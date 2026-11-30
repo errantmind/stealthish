@@ -7,7 +7,6 @@ from .extraction import readable, raw_html
 from . import search, tabs
 from .protocol import CAPABILITIES, Request, Result, http_url
 from .references import redact_fields
-from .verification import inspect
 
 
 def limit(config, params):
@@ -193,7 +192,7 @@ async def execute(session, request):
     if op == "resume":
         if params.get("confirmed") is not True:
             raise StealthishError("INVALID_REQUEST")
-        state = await inspect(page)
+        state = await session.verification.inspect(tab, page)
         if state["signal"]:
             signal = state["signal"]
             raise session.verification.error(tab, page, signal,

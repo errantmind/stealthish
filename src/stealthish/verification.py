@@ -78,7 +78,10 @@ class Signal:
     automatic: bool = False
 
 
-async def inspect(page):
+AWS_WAF_CHALLENGE = Signal("CHALLENGE_REQUIRED", "aws-waf-challenge-header", True)
+
+
+async def _inspect_page(page):
     url = page.url
     parsed = urlsplit(url)
     host, route = parsed.hostname or "", parsed.path.rstrip("/")
@@ -119,6 +122,10 @@ async def inspect(page):
 class Verification:
     def __init__(self):
         self.navigation = {}
+        # Response events precede the main-frame commit. A response for the next
+        # document must not clear a check on the still-displayed document.
+        self._pending_documents = {}
+        self._waf_documents = {}
         self.attempts = {}
         self.authentication = {}
         self.deadline = 0.0
@@ -133,6 +140,8 @@ class Verification:
 
     def forget(self, tab):
         self.navigation.pop(tab, None)
+        self._pending_documents.pop(tab, None)
+        self._waf_documents.pop(tab, None)
         self.attempts.pop(tab, None)
         self.authentication.pop(tab, None)
 
@@ -143,15 +152,44 @@ class Verification:
             if not request.is_navigation_request() or request.frame != page.main_frame:
                 return
             item = {**location(response.url), "httpStatus": response.status}
-            headers = response.headers
+            headers = response.headers  # The driver normalizes header names to lowercase.
+            if headers.get("x-amzn-waf-action", "").strip().lower() == "challenge":
+                item["wafAction"] = "challenge"
+            if not (300 <= response.status < 400 or response.status in {204, 205}):
+                # Use the full URL only in memory to match the frame commit.
+                # Diagnostics contain the redacted route, not the query string.
+                status = response.status if item.get("wafAction") else None
+                self._pending_documents[tab] = (response.url.partition("#")[0], status)
             ids = {name: headers[name] for name in ("cf-ray", "x-request-id")
                    if name in headers and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", headers[name])}
             if ids:
                 item["requestIds"] = ids
             self.navigation.setdefault(tab, deque(maxlen=12)).append(item)
         except Exception:
-            # Missing diagnostics must not change browser behavior.
+            # Some responses (for example, a detached frame) cannot be observed.
             return
+
+    def committed(self, tab, url):
+        url = url.partition("#")[0]
+        pending = self._pending_documents.pop(tab, None)
+        if pending and pending[0] == url:
+            if pending[1] is not None:
+                self._waf_documents[tab] = pending
+                return
+            # A new document can have the same URL as the challenge.
+            self._waf_documents.pop(tab, None)
+        elif tab in self._waf_documents and self._waf_documents[tab][0] != url:
+            self._waf_documents.pop(tab)
+
+    async def inspect(self, tab, page):
+        state = await _inspect_page(page)
+        document = self._waf_documents.get(tab)
+        if document and document[0] == state["url"].partition("#")[0]:
+            signal = state["signal"]
+            if signal is None or signal.code in {"AUTH_REQUIRED", "CONSENT_REQUIRED"}:
+                state["signal"] = AWS_WAF_CHALLENGE
+            state["httpStatus"] = document[1]
+        return state
 
     def record(self, tab, page, signal, state=None):
         now = asyncio.get_running_loop().time()
@@ -169,6 +207,10 @@ class Verification:
                       navigation=list(self.navigation.get(tab, ())))
         if state is not None:
             record.update(documentReady=state["ready"], documentState=state["documentState"])
+            if "httpStatus" in state:
+                record["httpStatus"] = state["httpStatus"]
+            else:
+                record.pop("httpStatus", None)
         return record
 
     def details(self, tab):
@@ -196,7 +238,8 @@ class Verification:
                 message = f"{site} verification is still present. The site remains paused. No retry was made."
             else:
                 duration = round(record["elapsedMs"] / 1000, 1)
-                message = f"{site} verification did not complete within {duration:g} seconds. The site is paused. No retry was made."
+                cause = f" (AWS WAF, HTTP {state['httpStatus']})" if signal == AWS_WAF_CHALLENGE else ""
+                message = f"{site} verification did not complete within {duration:g} seconds{cause}. The site is paused. No retry was made."
         data = {"verification": self.details(tab)}
         if code == "AUTH_REQUIRED":
             data.update(pauseScope="document", authentication=state.get("authentication") if state else None)
@@ -209,7 +252,7 @@ class Verification:
             urlsplit(state["url"]).scheme in {"http", "https"}
 
     async def check(self, tab, page, *, state=None):
-        state = await inspect(page) if state is None else state
+        state = await self.inspect(tab, page) if state is None else state
         self.authentication[tab] = state.get("authentication")
         signal = state["signal"]
         if signal is None:
@@ -225,7 +268,7 @@ class Verification:
             async with asyncio.timeout_at(self.wait_deadline):
                 while True:
                     await asyncio.sleep(POLL_SECONDS)
-                    state = await inspect(page)
+                    state = await self.inspect(tab, page)
                     self.authentication[tab] = state.get("authentication")
                     current = state["signal"]
                     if current is not None and not current.automatic:

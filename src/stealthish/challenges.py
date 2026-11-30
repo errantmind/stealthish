@@ -7,7 +7,7 @@ from .errors import StealthishError
 from .artifacts import requested, save_text
 from .protocol import Result
 from .references import redact_fields
-from .verification import inspect
+from .verification import AWS_WAF_CHALLENGE
 
 PAUSE_CODES = {"CHALLENGE_REQUIRED", "AUTH_REQUIRED", "CONSENT_REQUIRED", "ACCESS_DENIED"}
 
@@ -40,18 +40,24 @@ class Challenges:
                 "remainingSeconds": round(remaining, 1)}
 
     async def observe(self, session, tab, page):
-        state = await inspect(page)
+        state = await session.verification.inspect(tab, page)
         if state["signal"] is None and state["ready"]:
             # Observe again before releasing a check during a frame replacement.
             await asyncio.sleep(0.25)
-            state = await inspect(page)
+            state = await session.verification.inspect(tab, page)
         signal = state["signal"]
         session.verification.authentication[tab] = state.get("authentication")
         if signal is not None:
             origin = session.pause_origins.get(tab)
-            error = (session.verification.error(tab, page, signal, "human-required", state)
-                     if signal.code == "AUTH_REQUIRED" else
-                     StealthishError(signal.code, data={"rule": signal.rule}))
+            if signal == AWS_WAF_CHALLENGE:
+                # Retain the original deadline and status across screenshots and waits.
+                error = session.pause_errors.get(tab)
+                if not error or error.data.get("verification", {}).get("finalRule") != signal.rule:
+                    error = session.verification.error(tab, page, signal, "still-present", state)
+            elif signal.code == "AUTH_REQUIRED":
+                error = session.verification.error(tab, page, signal, "human-required", state)
+            else:
+                error = StealthishError(signal.code, data={"rule": signal.rule})
             session.pause(tab, signal.code, f"https://{origin}/" if origin else page.url, error)
             entry = self.entries.get(tab)
             if entry and urlsplit(page.url).hostname not in entry["hosts"]:
@@ -74,7 +80,7 @@ class Challenges:
             if result.data["challenge"] and not result.data["challenge"]["allowInput"]:
                 result.data["message"] = str(StealthishError(
                     "VERIFICATION_SCOPE" if result.data["challenge"]["state"] == "scope" else "VERIFICATION_LIMIT"))
-            elif result.data["challenge"] and not state["ready"]:
+            elif result.data["challenge"] and (not state["ready"] or state["signal"] == AWS_WAF_CHALLENGE):
                 result.data["challenge"].update(state="loading", allowInput=False, allowWait=True)
         else:
             result.data["challenge"] = ({"state": "cleared", "allowInput": False,
@@ -124,7 +130,7 @@ class Challenges:
         delay = params.get("waitAfterMs", 750)
         if type(delay) not in {int, float} or not 0 <= delay <= 10000:
             raise StealthishError("INVALID_REQUEST")
-        if action != "wait" and not state["ready"]:
+        if action != "wait" and (not state["ready"] or state["signal"] == AWS_WAF_CHALLENGE):
             return await self.result(session, tab, page, request.id)
         if action != "wait":
             await session.images.validate(tab, page, params.get("imageId"))

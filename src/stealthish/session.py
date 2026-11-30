@@ -16,7 +16,7 @@ from .ownership import ProfileLock, private_directory
 from .protocol import Request, Result
 from .references import References
 from .release import BROWSER_VERSION, load_release
-from .verification import Verification, inspect
+from .verification import Verification
 from .visual import Observations
 from .challenges import Challenges, PAUSE_CODES
 
@@ -175,8 +175,10 @@ class BrowserSession:
     def _frame_navigated(self, tab, page, frame):
         self.invalidate(tab)
         # Authentication applies to one document. Check the next document afresh.
-        if frame == page.main_frame and self.paused.get(tab) == "AUTH_REQUIRED":
-            self.clear_pause(tab)
+        if frame == page.main_frame:
+            self.verification.committed(tab, frame.url)
+            if self.paused.get(tab) == "AUTH_REQUIRED":
+                self.clear_pause(tab)
 
     def _refresh_paused_sites(self):
         self.paused_sites = {site for tab, site in self.pause_origins.items()
@@ -272,7 +274,7 @@ class BrowserSession:
         self.check_site_pause(page.url)
         state = None
         if previous == "AUTH_REQUIRED":
-            state = await inspect(page)
+            state = await self.verification.inspect(tab, page)
             self.verification.authentication[tab] = state.get("authentication")
             if state["signal"] is None and not state["ready"]:
                 if allow_auth_navigation:
