@@ -1,6 +1,7 @@
-"""Acquire the selected published Linux browser and uBlock Origin Lite package."""
+"""Acquire a private retail browser and the bundled uBlock Origin Lite package."""
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -22,7 +23,7 @@ BLOCKER_URL = f"https://github.com/uBlockOrigin/uBOL-home/releases/download/{BLO
 BLOCKER_SHA256 = "79236476535b63706749e088e0ce99bb31d3d2ff15fabb4d7e990be23d6e4613"
 
 
-def download(directory, name, url, expected):
+def download(directory, name, url, expected, *, limit=500_000_000):
     private_directory(directory)
     target = child(directory, name)
     if target.exists():
@@ -39,7 +40,7 @@ def download(directory, name, url, expected):
             size = 0
             while data := source.read(1024 * 1024):
                 size += len(data)
-                if size > 500_000_000 or time.monotonic() > deadline:
+                if size > limit or time.monotonic() > deadline:
                     raise StartupError("ACQUISITION_FAILED")
                 out.write(data)
         temporary.chmod(0o600)
@@ -116,14 +117,28 @@ def unpack_blocker(archive: Path, target: Path):
         raise StartupError("ACQUISITION_FAILED")
 
 
-def acquire(downloads: Path, release: Path):
-    browser = download(downloads, BROWSER_NAME, BROWSER_URL, BROWSER_SHA256)
+def acquire(downloads: Path, release: Path, *, browser_artifact=None):
+    if browser_artifact is None:
+        browser = download(downloads, BROWSER_NAME, BROWSER_URL, BROWSER_SHA256)
+        unpack_browser(browser, release / "browser")
+        provenance = {"url": BROWSER_URL, "sha256": BROWSER_SHA256,
+                      "verification": "Official HTTPS distribution and pinned digest; no independent publisher signature."}
+    else:
+        from .windows_chrome import MAX_INSTALLER, unpack_retail
+        if (os.name != "nt" or browser_artifact["type"] != "retail-pe-7z"
+                or not browser_artifact["url"].startswith("https://dl.google.com/")
+                or not 0 < browser_artifact["size"] <= MAX_INSTALLER):
+            raise StartupError("ACQUISITION_FAILED")
+        browser = download(downloads, "chrome-" + browser_artifact["sha256"] + ".exe",
+                           browser_artifact["url"], browser_artifact["sha256"], limit=browser_artifact["size"])
+        tar_program = Path(os.environ["SystemRoot"]) / "System32/tar.exe"
+        unpack_retail(browser, release / "browser", browser_artifact, tar_program)
+        provenance = {"url": browser_artifact["url"], "sha256": browser_artifact["sha256"],
+                      "verification": "Pinned installer and payload digests; valid Google Authenticode signatures."}
     blocker = download(downloads, BLOCKER_NAME, BLOCKER_URL, BLOCKER_SHA256)
-    unpack_browser(browser, release / "browser")
     unpack_blocker(blocker, release / "blocker")
     return {
-        "browser": {"url": BROWSER_URL, "sha256": BROWSER_SHA256,
-                    "verification": "Official HTTPS distribution and pinned digest; no independent publisher signature."},
+        "browser": provenance,
         "blocker": {"url": BLOCKER_URL, "sha256": BLOCKER_SHA256,
                     "verification": "Official upstream release; pinned published SHA-256 digest."},
     }

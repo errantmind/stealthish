@@ -17,7 +17,7 @@ import venv
 from .acquire import acquire
 from .compatibility import adapt_driver
 from .config import RELEASE_ID, SessionConfig
-from .errors import StartupError
+from .errors import MESSAGES, StartupError
 from .ownership import ProfileLock, private_directory
 from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DRIVER_VERSION,
                       DEPENDENCIES, child, digest, verify_files)
@@ -252,7 +252,11 @@ def verify_startup(root, name, lock, *, initialize=False):
     except subprocess.TimeoutExpired:
         raise StartupError("MAINTENANCE_REQUIRED") from None
     if result.returncode:
-        # Raw driver errors and profile details are not copied into normal output.
+        # Forward a known blocker code only, never raw subprocess diagnostics.
+        for line in reversed(result.stderr.splitlines()):
+            code = line.partition(b":")[0].decode("ascii", errors="replace")
+            if code.startswith("BLOCKER_") and code in MESSAGES:
+                raise StartupError(code)
         raise StartupError("MAINTENANCE_REQUIRED")
 
 
@@ -329,8 +333,9 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
         write_file(root / "config.toml", config_bytes(config))
         if old:
             marker = json.loads((root / "state/blocker.json").read_text())
-            marker["version"] = manifest["blockerVersion"]
-            write_json(root / "state/blocker.json", marker)
+            if marker.get("provider") != "store":
+                marker["version"] = manifest["blockerVersion"]
+                write_json(root / "state/blocker.json", marker)
         verify_startup(root, name, lock, initialize=old is None)
         write_json(root / "state/previous.json", record)
         launcher(root)

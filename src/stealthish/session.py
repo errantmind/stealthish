@@ -1,11 +1,13 @@
 """One foreground owner and one active request. No service or queue."""
 import asyncio
 import contextlib
+import json
 import secrets
 import tempfile
 from urllib.parse import urlsplit
 
-from .blocker import configure_blocker, load_blocker
+from .blocker import start_blocker
+from .blocker_policy import blocker_policy
 from .compatibility import identity_payload, launch_options, select_driver
 from .config import SessionConfig
 from .errors import StartupError, StealthishError
@@ -91,22 +93,30 @@ class BrowserSession:
                 try:
                     if calibration.browser.version != BROWSER_VERSION:
                         raise StartupError("RELEASE_INVALID")
+                    policy = await blocker_policy(calibration)
                     page = calibration.pages[0]
                     await page.goto(f"{origin}/{token}", wait_until="domcontentloaded")
                     payload = identity_payload(await page.evaluate(NATIVE))
                 finally:
                     await calibration.close()
+                options = launch_options(self.release, payload, headless=self.config.headless)
+                marker = self.config.data_dir / "state/blocker.json"
+                prior = json.loads(marker.read_bytes()) if marker.is_file() else {}
+                store_updates = policy != "bundled" or prior.get("provider") == "store"
+                if store_updates:
+                    options["ignore_default_args"].append("--disable-background-networking")
                 self._context = await self._runtime.chromium.launch_persistent_context(
-                    str(self.config.data_dir / "profile"),
-                    **launch_options(self.release, payload, headless=self.config.headless))
+                    str(self.config.data_dir / "profile"), **options)
                 self._context.set_default_timeout(self.config.action_timeout * 1000)
                 cdp = await self._context.browser.new_browser_cdp_session()
                 try:
                     await cdp.send("Stealthish.setIdentity", payload)
-                    if self._initialize:
-                        await configure_blocker(self._context, self.config, self.release)
-                        self._initialize = False
-                    await load_blocker(self._context, self.config, self.release)
+                    actual_policy = await blocker_policy(self._context)
+                    if actual_policy == "store" and not store_updates:
+                        raise StartupError("BLOCKER_PROVIDER_CHANGED")
+                    await start_blocker(self._context, self.config, self.release,
+                                        policy=actual_policy, initialize=self._initialize)
+                    self._initialize = False
                     await check_filtering(self._context, origin, token, receipts)
                     if (await cdp.send("Stealthish.identityStatus"))["errors"]:
                         raise StartupError("INCOMPATIBLE_DRIVER")

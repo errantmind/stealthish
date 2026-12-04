@@ -33,11 +33,14 @@ def status(config):
     try:
         # No browser launch, driver connection, or profile/site-data access.
         release = load_release(config)
+        marker = config.data_dir / "state/blocker.json"
+        blocker = json.loads(marker.read_bytes()) if marker.is_file() else {}
         return {"schemaVersion": 1, "code": "OK", "capabilities": CAPABILITIES, "release": config.release,
                 "profileBusy": busy, "platform": release.metadata["platform"],
                 "appVersion": release.metadata["appVersion"],
                 "browserVersion": release.metadata["browserVersion"],
-                "blockerVersion": release.metadata["blockerVersion"],
+                "blockerVersion": blocker.get("version", release.metadata["blockerVersion"]),
+                "blockerProvider": blocker.get("provider", "bundled"),
                 "validation": release.metadata["validation"],
                 "blockerConfigured": (config.data_dir / "state/blocker.json").is_file()}
     finally:
