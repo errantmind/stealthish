@@ -64,16 +64,24 @@ def validate_state(data, *, store_version=""):
         raise StartupError("BLOCKER_UNAVAILABLE") from None
 
 
+async def load_bundled(context, path):
+    cdp = await context.browser.new_browser_cdp_session()
+    try:
+        return (await cdp.send('Extensions.loadUnpacked', {'path': str(path)}))['id']
+    except DriverError:
+        raise StartupError('BLOCKER_INSTALL_FAILED') from None
+    finally:
+        await cdp.detach()
+
+
 async def configure_blocker(context, config, release):
     """Explicit first installation only; never reset a configured profile."""
     marker = config.data_dir / "state/blocker.json"
     if marker.exists():
         raise StartupError("BLOCKER_SETUP_REQUIRED")
     verify_files(config.data_dir / "blocker", release.metadata["files"]["blocker"], allow_metadata=True)
-    cdp = await context.browser.new_browser_cdp_session()
+    eid = await load_bundled(context, config.data_dir / 'blocker')
     try:
-        eid = (await cdp.send("Extensions.loadUnpacked", {
-            "path": str(config.data_dir / "blocker")}))["id"]
         await asyncio.sleep(1)
         await extension_call(context, eid, """async ids => {
             await chrome.runtime.sendMessage({what:'applyRulesets',enabledRulesets:ids});
@@ -84,8 +92,8 @@ async def configure_blocker(context, config, release):
         with marker.open("x") as out:
             json.dump({"id": eid, "version": BLOCKER_VERSION}, out)
         marker.chmod(0o600)
-    finally:
-        await cdp.detach()
+    except DriverError:
+        raise StartupError('BLOCKER_SETTINGS_UNAVAILABLE') from None
 
 
 async def load_blocker(context, config, release):
@@ -99,11 +107,7 @@ async def load_blocker(context, config, release):
         manifest = json.loads((path / "manifest.json").read_text())
         if manifest["version"] != BLOCKER_VERSION or manifest.get("update_url"):
             raise ValueError()
-        cdp = await context.browser.new_browser_cdp_session()
-        try:
-            eid = (await cdp.send("Extensions.loadUnpacked", {"path": str(path)}))["id"]
-        finally:
-            await cdp.detach()
+        eid = await load_bundled(context, path)
         if eid != expected["id"] or expected["version"] != BLOCKER_VERSION:
             raise ValueError()
         # Native registration can finish before the selected worker starts.

@@ -17,7 +17,7 @@ from .operations import execute
 from .ownership import ProfileLock, private_directory
 from .protocol import Request, Result
 from .references import References
-from .release import BROWSER_VERSION, load_release
+from .release import load_release
 from .verification import Verification
 from .visual import Observations
 from .challenges import Challenges, PAUSE_CODES
@@ -91,7 +91,7 @@ class BrowserSession:
                 calibration = await self._runtime.chromium.launch_persistent_context(
                     path, **launch_options(self.release))
                 try:
-                    if calibration.browser.version != BROWSER_VERSION:
+                    if calibration.browser.version != self.release.metadata["browserVersion"]:
                         raise StartupError("RELEASE_INVALID")
                     policy = await blocker_policy(calibration)
                     page = calibration.pages[0]

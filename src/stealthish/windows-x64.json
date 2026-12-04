@@ -16,7 +16,7 @@
   "target": {
     "minimumWindowsBuild": 22000,
     "rendering": "windows-native",
-    "scope": "Unpublished Windows 11 x64 candidate; native product acceptance pending.",
+    "scope": "Native Windows 11 x64; private Google Chrome with native graphics.",
     "python": "cpython-3.14.9-windows-x86_64-none",
     "browser": {
       "type": "retail-pe-7z",

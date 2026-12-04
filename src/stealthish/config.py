@@ -7,6 +7,7 @@ import sys
 import tomllib
 
 from .errors import StartupError
+from .host import RENDERING
 
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 
@@ -27,7 +28,7 @@ class SessionConfig:
     navigation_timeout: float = 60
     text_limit: int = 16000
     tab_limit: int = 20
-    rendering: str = "linux-vulkan"
+    rendering: str = RENDERING
     search_engine: str = "kagi"
     headless: bool = True
     tab_policy: str = "strict"
@@ -48,7 +49,7 @@ class SessionConfig:
                 raise ValueError()
             if type(self.verification_actions) is not int or not 1 <= self.verification_actions <= 100:
                 raise ValueError()
-            if self.rendering != "linux-vulkan" or self.search_engine not in {
+            if self.rendering != RENDERING or self.search_engine not in {
                 "kagi", "google", "bing", "yahoo", "duckduckgo", "brave"
             }:
                 raise ValueError()

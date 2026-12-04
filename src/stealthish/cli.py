@@ -10,6 +10,7 @@ import sys
 
 from .config import SessionConfig, default_paths
 from .errors import StealthishError
+from .host import ENV_PYTHON, WINDOWS
 from .ownership import ProfileLock
 from .protocol import CAPABILITIES, MAX_LINE, Request, Result
 from .release import child, load_release, verify_files
@@ -47,11 +48,18 @@ def status(config):
         lock.close()
 
 
-async def run(config):
-    reader = asyncio.StreamReader(limit=MAX_LINE + 1)
-    protocol = asyncio.StreamReaderProtocol(reader)
+async def run(config, *, parent_pipe=False):
     loop = asyncio.get_running_loop()
-    transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+    transport = None
+    if WINDOWS:
+        # Anonymous stdin pipes from Node are not asyncio overlapped-read handles.
+        async def readline():
+            return await asyncio.to_thread(sys.stdin.buffer.readline, MAX_LINE + 2)
+    else:
+        reader = asyncio.StreamReader(limit=MAX_LINE + 1)
+        transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+        readline = reader.readline
+    pending_line = None
     active = None
     owner = asyncio.current_task()
 
@@ -61,13 +69,15 @@ async def run(config):
         else:
             owner.cancel()
 
-    loop.add_signal_handler(signal.SIGINT, interrupt)
-    loop.add_signal_handler(signal.SIGTERM, owner.cancel)
+    if not WINDOWS:
+        loop.add_signal_handler(signal.SIGINT, interrupt)
+        loop.add_signal_handler(signal.SIGTERM, owner.cancel)
     try:
         async with BrowserSession(config) as session:
             while True:
                 try:
-                    line = await reader.readline()
+                    line = await (pending_line if pending_line is not None else readline())
+                    pending_line = None
                 except ValueError:
                     emit(Result(None, status="error", code="INVALID_REQUEST").to_dict())
                     return 2
@@ -83,6 +93,13 @@ async def run(config):
                     return 2
                 active = asyncio.create_task(session.execute(request))
                 try:
+                    if parent_pipe and request.operation != 'close':
+                        # Pi has a single outstanding request. On Windows it closes stdin
+                        # to cancel that session instead of killing Python with SIGINT.
+                        pending_line = asyncio.create_task(readline())
+                        done, _ = await asyncio.wait((active, pending_line), return_when=asyncio.FIRST_COMPLETED)
+                        if pending_line in done and not pending_line.result():
+                            active.cancel()
                     result = await active
                 except asyncio.CancelledError:
                     result = Result(request.id, status="cancelled", code="CANCELLED",
@@ -93,9 +110,12 @@ async def run(config):
                 if request.operation == "close":
                     return 0
     finally:
-        transport.close()
-        loop.remove_signal_handler(signal.SIGINT)
-        loop.remove_signal_handler(signal.SIGTERM)
+        if pending_line is not None:
+            pending_line.cancel()
+        if transport is not None:
+            transport.close()
+            loop.remove_signal_handler(signal.SIGINT)
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def selected_environment(config, argv):
@@ -105,11 +125,17 @@ def selected_environment(config, argv):
     if environment.is_dir() and Path(sys.prefix).resolve() != environment.resolve():
         manifest = json.loads((root / "manifest.json").read_text())
         verify_files(child(root, manifest["environmentPath"]), manifest["environmentFiles"], ignore_bytecode=True)
-        python = environment / "bin/python"
-        os.execv(python, [str(python), "-I", "-B", "-m", "stealthish", *argv])
+        python = environment / ENV_PYTHON
+        command = [str(python), '-I', '-B', '-m', 'stealthish', *argv]
+        if WINDOWS:
+            import subprocess
+            raise SystemExit(subprocess.call(command))
+        os.execv(python, command)
 
 
 def main(argv=None):
+    if WINDOWS:
+        sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(prog="stealthish", description="Standalone browser with pinned release setup.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -121,6 +147,7 @@ def main(argv=None):
         if name == "run":
             item.add_argument("--headed", action="store_true", help="Explicit human access; automation is blocked.")
             item.add_argument("--tab-policy", choices=("strict", "lru"))
+            item.add_argument('--parent-pipe', action='store_true', help=argparse.SUPPRESS)
         if name in ("prepare", "activate", "_verify"):
             item.add_argument("--release", required=True)
         if name == "recover":
@@ -157,7 +184,7 @@ def main(argv=None):
             return 0
         config = replace(config, headless=not args.headed,
                          tab_policy=args.tab_policy or config.tab_policy)
-        return asyncio.run(run(config))
+        return asyncio.run(run(config, parent_pipe=args.parent_pipe))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
     except StealthishError as error:

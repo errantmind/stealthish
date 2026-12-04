@@ -8,7 +8,7 @@ A foreground browser CLI and async Python API for local AI workflows: headless b
 
 At each backend startup, a Pi Agent extension discovers the most recently published Stealthish release, including prereleases. It verifies the manifest and wheel against GitHub's asset digests, then acquires or reuses that release's pinned uv, managed Python, dependencies, private Chrome, and uBlock Origin Lite. No version pin in Pi, separate clone, system Python, PATH edit, or setup command is required. Updates preserve profile backups and side-by-side repair. Running sessions keep their release until restart. Lookup or setup failures are reported without selecting an older release.
 
-[v0.1.0.dev8](https://github.com/errantmind/stealthish/releases/tag/v0.1.0.dev8) is a **Linux x86-64 prerelease** requiring glibc 2.31+, native browser libraries, and working Vulkan GPU support. It was measured on NVIDIA. Windows/macOS browser support is unfinished.
+The release manifest selects Linux x86-64 (glibc 2.31+, native browser libraries, Vulkan) or native Windows 11 x64 (build 22000+, native Chrome graphics). Windows uses `%LOCALAPPDATA%\Stealthish` and does not install system Chrome or edit Chrome policy. If Chrome prohibits the bundled blocker and cannot use the official Store package, setup reports the specific blocker error before browsing. macOS is not a release target.
 
 All nine Pi tools and `/browser` controls remain. Explicit headed access permits sign-in while automation is blocked. Existing profiles are not imported automatically. See the [Pi browser guide](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md) for setup and controls.
 

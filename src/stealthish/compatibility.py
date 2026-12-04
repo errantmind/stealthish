@@ -120,7 +120,7 @@ def identity_payload(native):
 def launch_options(release, payload=None, *, headless=True):
     options = {"executable_path": str(release.executable), "headless": True,
                "chromium_sandbox": True, "no_viewport": True,
-               "args": ["--window-size=1440,1000", "--screen-info={1920x1080}", *GPU_ARGS],
+               "args": ["--window-size=1440,1000", "--screen-info={1920x1080}", *(GPU_ARGS if release.metadata["platform"] == "linux" else ())],
                "ignore_default_args": ["--enable-unsafe-swiftshader"]}
     if not headless:
         # Explicit human access uses the real desktop. Keep the measured

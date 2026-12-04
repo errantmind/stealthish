@@ -4,13 +4,14 @@ import hashlib
 from importlib.metadata import version
 import json
 from pathlib import Path, PurePosixPath
-import platform
 import re
 import sys
 
 from .errors import StartupError
 
-VERSION = "0.1.0.dev12"
+from .host import NODE, RENDERING, WINDOWS, target_key, windows_distribution
+
+VERSION = "0.1.0.dev13"
 DRIVER_VERSION = "1.64.4"
 DEPENDENCIES = {
     "patchright": DRIVER_VERSION, "greenlet": "3.5.6", "pyee": "14.0.0", "typing-extensions": "4.16.0",
@@ -77,7 +78,7 @@ class Release:
 
     @property
     def node(self):
-        return self.root / "driver/node"
+        return self.root / "driver" / NODE
 
 
 def load_release(config, *, _maintenance=False) -> Release:
@@ -103,13 +104,15 @@ def load_release(config, *, _maintenance=False) -> Release:
         ):
             raise ValueError()
         if (data["appVersion"] != VERSION or data["driverVersion"] != DRIVER_VERSION
-                or version("patchright") != DRIVER_VERSION or data["browserVersion"] != BROWSER_VERSION
+                or version("patchright") != DRIVER_VERSION
                 or data["blockerVersion"] != BLOCKER_VERSION):
             raise ValueError()
-        if sys.platform != "linux" or data["platform"] != "linux" or platform.machine() != data["architecture"]:
+        target_key()
+        if data["platform"] != sys.platform or data["architecture"] != "x86_64" or config.rendering != RENDERING:
             raise StartupError("UNSUPPORTED_PLATFORM")
-        if data["architecture"] != "x86_64" or config.rendering != "linux-vulkan":
-            raise StartupError("UNSUPPORTED_PLATFORM")
+        browser = windows_distribution()["target"]["browser"] if WINDOWS else {"version": BROWSER_VERSION, "executable": "chrome"}
+        if data["browserVersion"] != browser["version"] or data["browserExecutable"] != browser["executable"]:
+            raise ValueError()
         if set(data["files"]) != {"browser", "driver", "blocker"}:
             raise ValueError()
         for area, entries in data["files"].items():

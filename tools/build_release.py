@@ -1,8 +1,7 @@
 """Build local publication assets. Never commit, tag, upload, or publish.
 
 Run with Python 3.14 and packaging==26.0. Build the application wheel first.
-Normal publication includes only the accepted Linux target. An explicit local
-candidate also includes Windows and does not emit publishable manifest names.
+One wheel and one release manifest cover Linux and Windows x64.
 """
 import argparse
 import hashlib
@@ -21,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from stealthish.acquire import BROWSER_URL, BROWSER_SHA256, BLOCKER_URL, BLOCKER_SHA256  # noqa: E402
 from stealthish.compatibility import SOURCE_SHA256  # noqa: E402
+from stealthish.host import windows_distribution  # noqa: E402
 from stealthish.release import VERSION, BROWSER_VERSION, BLOCKER_VERSION, DEPENDENCIES  # noqa: E402
 
 
@@ -28,7 +28,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(wheel, output, *, windows_candidate=False):
+def build(wheel, output):
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     if project["project"]["version"] != VERSION or wheel.name != f"stealthish-{VERSION}-py3-none-any.whl":
@@ -60,20 +60,14 @@ def build(wheel, output, *, windows_candidate=False):
             "browser": {"version": BROWSER_VERSION, "url": BROWSER_URL, "sha256": BROWSER_SHA256},
         }},
     }
-    if windows_candidate:
-        windows = json.loads((ROOT / "distribution/windows-x64.json").read_text())
-        target = windows["target"]
-        record["python"][target["python"]] = windows["python"]
-        record["targets"]["win32-x64"] = {**target, "wheels": locked_wheels(packages, ["win_amd64"])}
-        if (output / "stealthish-release.json").exists():
-            raise ValueError("Use a separate candidate directory, not an existing release.")
+    windows = windows_distribution()
+    target = windows["target"]
+    record["python"][target["python"]] = windows["python"]
+    record["targets"]["win32-x64"] = {**target, "wheels": locked_wheels(packages, ["win_amd64"])}
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(wheel, output / wheel.name)
-    manifest = output / ("stealthish-candidate.json" if windows_candidate else "stealthish-release.json")
+    manifest = output / "stealthish-release.json"
     manifest.write_text(json.dumps(record, indent=2) + "\n")
-    if windows_candidate:
-        print(f"Local candidate only: {manifest} (SHA-256 {sha(manifest)})")
-        return
     pin = {"schemaVersion": 1, "manifest": {"url": base + manifest.name, "sha256": sha(manifest)}}
     (output / "stealthish-pin.json").write_text(json.dumps(pin, indent=2) + "\n")
     print(json.dumps({"output": str(output), "version": VERSION, "manifest": pin["manifest"],
@@ -108,6 +102,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--windows-candidate", action="store_true", help="Build local candidate metadata only.")
     args = parser.parse_args()
-    build(args.wheel.resolve(), args.output.resolve(), windows_candidate=args.windows_candidate)
+    build(args.wheel.resolve(), args.output.resolve())

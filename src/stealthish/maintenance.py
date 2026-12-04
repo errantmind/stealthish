@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import shlex
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -18,6 +19,7 @@ from .acquire import acquire
 from .compatibility import adapt_driver
 from .config import RELEASE_ID, SessionConfig
 from .errors import MESSAGES, StartupError
+from .host import ENV_PYTHON, NODE, WINDOWS, target_key, windows_distribution
 from .ownership import ProfileLock, private_directory
 from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DRIVER_VERSION,
                       DEPENDENCIES, child, digest, verify_files)
@@ -34,12 +36,21 @@ def write_file(path: Path, data: bytes):
             out.flush()
             os.fsync(out.fileno())
         temporary.chmod(0o600)
-        temporary.replace(path)
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if WINDOWS:
+            import ctypes
+            from ctypes import wintypes
+            move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+            move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+            move.restype = wintypes.BOOL
+            if not move(str(temporary), str(path), 0x1 | 0x8):  # replace existing, write through
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            temporary.replace(path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -51,18 +62,12 @@ def write_json(path, value):
 def config_bytes(config):
     values = {"schema_version": 1, **asdict(config)}
     values["data_dir"] = str(config.data_dir)
-    return ("\n".join(f"{key} = {json.dumps(value)}" for key, value in values.items()) + "\n").encode()
+    return ("\n".join(f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in values.items()) + "\n").encode()
 
 
 def hashes(root):
     return {p.relative_to(root).as_posix(): digest(p)
             for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
-
-
-def require_linux():
-    import platform
-    if sys.platform != "linux" or platform.machine() != "x86_64":
-        raise StartupError("UNSUPPORTED_PLATFORM")
 
 
 def release_path(root, name):
@@ -84,7 +89,7 @@ def environment(release):
             raise StartupError("RELEASE_INVALID")
         distributions.append(dist)
     target = release / "env"
-    venv.EnvBuilder(with_pip=False, symlinks=True).create(target)
+    venv.EnvBuilder(with_pip=False, symlinks=not WINDOWS).create(target)
     site = target / Path(sysconfig.get_path("purelib")).relative_to(sys.prefix)
     private_directory(site)
     for dist in distributions:
@@ -96,7 +101,7 @@ def environment(release):
             source = Path(dist.locate_file(entry))
             if source.is_symlink() or not source.resolve().is_relative_to(base):
                 raise StartupError("RELEASE_INVALID")
-            destination = child(site, str(entry))
+            destination = child(site, entry.as_posix())
             private_directory(destination.parent)
             shutil.copy2(source, destination)
     package = site / "stealthish"
@@ -106,7 +111,7 @@ def environment(release):
 
 
 def prepare(data_dir: Path, name: str, *, _lock=None):
-    require_linux()
+    target_key()
     root = data_dir.expanduser().resolve()
     with (nullcontext(_lock) if _lock else ProfileLock(root)):
         if (root / MARKER).exists():
@@ -116,18 +121,20 @@ def prepare(data_dir: Path, name: str, *, _lock=None):
             raise StartupError("RELEASE_EXISTS")
         private_directory(target)
         try:
-            provenance = acquire(root / "downloads", target)
+            browser = windows_distribution()['target']['browser'] if WINDOWS else None
+            provenance = acquire(root / "downloads", target, browser_artifact=browser)
             import patchright
             driver = Path(patchright.__file__).parent / "driver"
             shutil.copytree(driver / "package", target / "driver/package")
-            shutil.copy2(driver / "node", target / "driver/node")
+            shutil.copy2(driver / NODE, target / "driver" / NODE)
             bundle = target / "driver/package/lib/coreBundle.js"
             bundle.write_bytes(adapt_driver(bundle.read_bytes()))
             site = environment(target)
             manifest = {
                 "schemaVersion": 1, "release": name, "appVersion": VERSION,
-                "platform": "linux", "architecture": "x86_64",
-                "browserExecutable": "chrome", "browserVersion": BROWSER_VERSION,
+                "platform": sys.platform, "architecture": "x86_64",
+                "browserExecutable": browser['executable'] if browser else 'chrome',
+                "browserVersion": browser['version'] if browser else BROWSER_VERSION,
                 "driverVersion": DRIVER_VERSION, "blockerVersion": BLOCKER_VERSION,
                 "dependencyVersions": DEPENDENCIES,
                 "files": {area: hashes(target / area) for area in ("browser", "driver", "blocker")},
@@ -135,7 +142,7 @@ def prepare(data_dir: Path, name: str, *, _lock=None):
                 "environmentPath": site.relative_to(target).as_posix(),
                 "environmentFiles": hashes(site), "pythonVersion": sys.version.split()[0],
                 "provenance": provenance,
-                "validation": {"status": "PREPARED", "liveSites": "NOT_CHECKED", "windows": "DEFERRED"},
+                "validation": {"status": "PREPARED", "liveSites": "NOT_CHECKED"},
             }
             write_json(target / "manifest.json", manifest)
         except BaseException:
@@ -179,8 +186,19 @@ def sync_tree(root):
         for name in files:
             path = Path(directory) / name
             if not path.is_symlink():
-                with path.open("rb") as source:
-                    os.fsync(source.fileno())
+                # FlushFileBuffers needs write access. Change only the backup copy,
+                # and retain its read-only attribute when the flush is complete.
+                readonly = WINDOWS and not (path.stat().st_mode & stat.S_IWRITE)
+                if readonly:
+                    path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                try:
+                    with path.open('r+b' if WINDOWS else 'rb') as source:
+                        os.fsync(source.fileno())
+                finally:
+                    if readonly:
+                        path.chmod(stat.S_IREAD)
+        if WINDOWS:
+            continue  # Directory descriptors are POSIX-only. The selection record uses write-through replacement.
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -192,10 +210,28 @@ def stamp():
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 
 
+def require_closed_profile(root):
+    if WINDOWS:
+        import _winapi
+        # Retail Chrome holds profile/lockfile for writing with delete-on-close.
+        # OPEN_EXISTING: never create, truncate, delete, or steal Chrome's lock.
+        try:
+            handle = _winapi.CreateFile(str(root / 'profile/lockfile'), 0, 0, 0, 3, 0x80, 0)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            if error.winerror in {5, 32}:
+                raise StartupError('PROFILE_BUSY') from None
+            raise
+        _winapi.CloseHandle(handle)
+    else:
+        profile_lock = root / 'profile/SingletonLock'
+        if profile_lock.exists() or profile_lock.is_symlink():
+            raise StartupError('PROFILE_BUSY')
+
+
 def backup(root):
-    profile_lock = root / "profile/SingletonLock"
-    if profile_lock.exists() or profile_lock.is_symlink():
-        raise StartupError("PROFILE_BUSY")
+    require_closed_profile(root)
     saved = root / "recovery" / stamp()
     private_directory(saved)
     names = ("profile", "blocker", "config.toml", "state/blocker.json")
@@ -239,16 +275,30 @@ def verify_backup(root, record):
 
 def verify_startup(root, name, lock, *, initialize=False):
     release = release_path(root, name)
-    python = release / "env/bin/python"
+    python = release / 'env' / ENV_PYTHON
     if not python.is_file():
         raise StartupError("RELEASE_INVALID")
     command = [str(python), "-I", "-B", "-m", "stealthish", "_verify",
-               "--data-dir", str(root), "--release", name, "--owner-fd", str(lock.fd)]
+               "--data-dir", str(root), "--release", name]
     if initialize:
         command.append("--initialize")
     try:
-        result = subprocess.run(command, pass_fds=(lock.fd,), capture_output=True,
-                                timeout=180, check=False)
+        if WINDOWS:
+            import _winapi
+            import msvcrt
+            process = _winapi.GetCurrentProcess()
+            handle = _winapi.DuplicateHandle(process, msvcrt.get_osfhandle(lock.fd), process, 0,
+                                             True, _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                startup = subprocess.STARTUPINFO()
+                startup.lpAttributeList = {'handle_list': [handle]}
+                result = subprocess.run([*command, '--owner-fd', str(handle)], startupinfo=startup,
+                                        close_fds=True, capture_output=True, timeout=180, check=False)
+            finally:
+                _winapi.CloseHandle(handle)
+        else:
+            result = subprocess.run([*command, '--owner-fd', str(lock.fd)], pass_fds=(lock.fd,),
+                                    capture_output=True, timeout=180, check=False)
     except subprocess.TimeoutExpired:
         raise StartupError("MAINTENANCE_REQUIRED") from None
     if result.returncode:
@@ -280,18 +330,31 @@ import sys
 import tomllib
 root = Path(sys.argv[1]).resolve()
 try:
-    name = tomllib.loads((root / "config.toml").read_text())["release"]
+    name = tomllib.loads((root / "config.toml").read_text(encoding='utf-8'))["release"]
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", name):
         raise ValueError()
-    python = root / "releases" / name / "env/bin/python"
+    python = root / 'releases' / name / 'env' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     args = sys.argv[2:] or ["status"]
-    os.execv(python, [str(python), "-I", "-B", "-m", "stealthish", *args, "--data-dir", str(root)])
+    command = [str(python), '-I', '-B', '-m', 'stealthish', *args, '--data-dir', str(root)]
+    if os.name == 'nt':
+        import subprocess
+        sys.exit(subprocess.call(command))
+    os.execv(python, command)
 except (OSError, KeyError, ValueError):
     sys.exit("No usable selected release. Use explicit setup or recovery.")
 '''
     # Use the fixed base interpreter, including managed Python. No system
     # Python or shell PATH change is required. Quote paths with spaces safely.
     python = str(Path(sys._base_executable).resolve())
+    if WINDOWS:
+        write_file(root / 'state/select_release.py', data.encode())
+        base = Path(python)
+        interpreter = ('%~dp0' + str(base.relative_to(root)).replace('%', '%%')
+                       if base.is_relative_to(root) else python.replace('%', '%%'))
+        script = ('@echo off\r\nsetlocal DisableDelayedExpansion\r\n"' + interpreter +
+                  '" -I -B "%~dp0state\\select_release.py" "%~dp0." %*\r\nexit /b %errorlevel%\r\n')
+        write_file(root / 'stealthish.cmd', script.encode('mbcs'))
+        return
     script = "#!/bin/sh\nexec " + shlex.quote(python) + " -I -B -c " + shlex.quote(data)
     script += " " + shlex.quote(str(root)) + ' "$@"\n'
     write_file(root / "stealthish", script.encode())
@@ -299,7 +362,7 @@ except (OSError, KeyError, ValueError):
 
 
 def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
-    require_linux()
+    target_key()
     root = data_dir.expanduser().resolve()
     with (nullcontext(_lock) if _lock else ProfileLock(root)) as lock:
         if (root / MARKER).exists():
@@ -316,8 +379,12 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
             verify_files(target / area, files)
         verify_files(child(target, manifest["environmentPath"]), manifest["environmentFiles"], ignore_bytecode=True)
         old = SessionConfig.load(root / "config.toml") if (root / "config.toml").exists() else None
-        if old and (old.data_dir != root or old.release == name):
-            raise StartupError("INVALID_CONFIG")
+        if old:
+            if old.data_dir != root or old.release == name:
+                raise StartupError('INVALID_CONFIG')
+            previous = json.loads((release_path(root, old.release) / 'manifest.json').read_bytes())
+            if tuple(map(int, previous['browserVersion'].split('.'))) > tuple(map(int, manifest['browserVersion'].split('.'))):
+                raise StartupError('PROFILE_DOWNGRADE_BLOCKED')
         if not old and ((root / "profile").exists() and any((root / "profile").iterdir())):
             raise StartupError("INVALID_CONFIG")
         record = backup(root)
@@ -341,12 +408,12 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
         launcher(root)
         (root / MARKER).unlink()
     return {"code": "OK", "release": name, "previous": record["previous"],
-            "launcher": str(root / "stealthish"), "recovery": record["backup"],
+            "launcher": str(root / ('stealthish.cmd' if WINDOWS else 'stealthish')), "recovery": record["backup"],
             "next": "Use real browsing tasks. Startup did not prove account or live-site acceptance."}
 
 
 def recover(data_dir: Path, *, accept_data_loss=False, _lock=None):
-    require_linux()
+    target_key()
     if not accept_data_loss:
         raise StartupError("RECOVERY_CONFIRMATION_REQUIRED")
     root = data_dir.expanduser().resolve()
@@ -359,9 +426,7 @@ def recover(data_dir: Path, *, accept_data_loss=False, _lock=None):
         if record.get("restored"):
             raise StartupError("NO_RECOVERY")
         saved, present = verify_backup(root, record)
-        profile_lock = root / "profile/SingletonLock"
-        if profile_lock.exists() or profile_lock.is_symlink():
-            raise StartupError("PROFILE_BUSY")
+        require_closed_profile(root)
         write_json(pending, record)
         # Preserve post-update data rather than erase it. Repeating interrupted
         # recovery creates another kept copy, then restores the same verified backup.

@@ -8,7 +8,8 @@ import uuid
 from .acquire import BROWSER_URL, BROWSER_SHA256, BLOCKER_URL, BLOCKER_SHA256
 from .config import SessionConfig
 from .errors import StartupError
-from .maintenance import (MARKER, activate, prepare, recover, release_path, require_linux,
+from .host import ENV_PYTHON, RENDERING, WINDOWS, target_key, windows_distribution
+from .maintenance import (MARKER, activate, prepare, recover, release_path,
                           write_json)
 from .ownership import ProfileLock
 from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DEPENDENCIES,
@@ -24,11 +25,14 @@ def read_pin(path: Path, expected: str):
     if not re.fullmatch(r"[a-f0-9]{64}", expected) or digest(path) != expected:
         raise StartupError("RELEASE_INVALID")
     pin = json.loads(path.read_text())
-    target = pin["targets"]["linux-x64"]
+    target = pin.get("targets", {}).get(target_key())
+    if not target:
+        raise StartupError("UNSUPPORTED_PLATFORM")
+    browser = windows_distribution()["target"]["browser"] if WINDOWS else {
+        "version": BROWSER_VERSION, "url": BROWSER_URL, "sha256": BROWSER_SHA256}
     if (pin["schemaVersion"] != 1 or pin["appVersion"] != VERSION
-            or pin["protocolVersion"] != 1 or target["rendering"] != "linux-vulkan"
-            or target["browser"] != {"version": BROWSER_VERSION, "url": BROWSER_URL,
-                                      "sha256": BROWSER_SHA256}
+            or pin["protocolVersion"] != 1 or target["rendering"] != RENDERING
+            or target["browser"] != browser
             or pin["blocker"] != {"version": BLOCKER_VERSION, "url": BLOCKER_URL,
                                    "sha256": BLOCKER_SHA256}
             or {row["name"]: row["version"] for row in target["wheels"]} != DEPENDENCIES):
@@ -36,7 +40,7 @@ def read_pin(path: Path, expected: str):
     py = pin["python"][target["python"]]
     if sys.version.split()[0] != f'{py["major"]}.{py["minor"]}.{py["patch"]}':
         raise StartupError("RELEASE_INVALID")
-    return pin
+    return target
 
 
 def ensure(data_dir: Path, manifest: Path, expected: str):
@@ -45,8 +49,7 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
     A repair creates a new immutable release. Never modify a selected release,
     downgrade a profile, reset blocker preferences, or replay a page operation.
     """
-    require_linux()
-    read_pin(manifest, expected)
+    target = read_pin(manifest, expected)
     root = data_dir.expanduser().resolve()
     with ProfileLock(root) as lock:
         marker = root / MARKER
@@ -64,7 +67,7 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
             old_manifest = json.loads((release_path(root, old.release) / "manifest.json").read_text())
             try:
                 current_browser = tuple(int(x) for x in old_manifest["browserVersion"].split("."))
-                wanted_browser = tuple(int(x) for x in BROWSER_VERSION.split("."))
+                wanted_browser = tuple(int(x) for x in target["browser"]["version"].split("."))
             except (KeyError, TypeError, ValueError):
                 raise StartupError("RELEASE_INVALID") from None
             if current_browser > wanted_browser:
@@ -76,7 +79,7 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
                     if not (root / "state/blocker.json").is_file():
                         raise StartupError("BLOCKER_SETUP_REQUIRED")
                     return {"code": "OK", "release": old.release, "appVersion": VERSION,
-                            "changed": False, "python": str(release.root / "env/bin/python")}
+                            "changed": False, "python": str(release.root / "env" / ENV_PYTHON)}
                 except StartupError as error:
                     if error.code != "RELEASE_INVALID":
                         raise
@@ -101,4 +104,4 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
                     recover(root, accept_data_loss=True, _lock=lock)
             raise
         return {"code": "OK", "release": name, "appVersion": VERSION,
-                "changed": True, "python": str(release_path(root, name) / "env/bin/python")}
+                "changed": True, "python": str(release_path(root, name) / "env" / ENV_PYTHON)}

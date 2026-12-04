@@ -28,17 +28,26 @@ class ProfileLock:
         private_directory(self.root)
         private_directory(self.root / "state")
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.root / "state/owner.lock", flags, 0o600)
+        path = self.root / "state/owner.lock"
+        if sys.platform == 'win32':
+            import _winapi
+            import msvcrt
+            # Deny other writers for the lifetime of this open file, including
+            # duplicates inherited by the selected release's verifier.
+            try:
+                # GENERIC_READ|WRITE, FILE_SHARE_READ, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL
+                handle = _winapi.CreateFile(str(path), 0xC0000000, 1, 0, 4, 0x80, 0)
+            except OSError as error:
+                if error.winerror == 32:
+                    raise StartupError('PROFILE_BUSY') from None
+                raise
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+        else:
+            fd = os.open(path, flags, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise StartupError("INVALID_CONFIG")
-            if sys.platform == "win32":
-                import msvcrt
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"\0")
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
+            if sys.platform != 'win32':
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -53,16 +62,23 @@ class ProfileLock:
     @classmethod
     def adopt(cls, root: Path, fd: int):
         """Use the same open lock description in a maintenance child process."""
-        if sys.platform != "linux":
-            raise StartupError("UNSUPPORTED_PLATFORM")
-        import fcntl
         lock = cls(root)
+        if sys.platform == 'win32':
+            import msvcrt
+            fd = msvcrt.open_osfhandle(fd, os.O_RDWR)
+            os.set_inheritable(fd, False)
         held = os.fstat(fd)
         expected = (root / "state/owner.lock").lstat()
-        if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (expected.st_dev, expected.st_ino):
+        if not stat.S_ISREG(held.st_mode) or not os.path.samestat(held, expected):
+            if sys.platform == 'win32':
+                os.close(fd)
             raise StartupError("PROFILE_BUSY")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lock.fd = os.dup(fd)
+        if sys.platform == 'win32':
+            lock.fd = fd
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.fd = os.dup(fd)
         return lock
 
     def close(self):
