@@ -1,26 +1,21 @@
-"""Acquire a private retail browser and the bundled uBlock Origin Lite package."""
+"""Acquire private retail Chrome. Chrome installs its own signed Store package."""
 import io
 import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import tarfile
 import time
 import urllib.request
 import uuid
-import zipfile
 
 from .errors import StartupError
 from .ownership import private_directory
-from .release import BROWSER_VERSION, BLOCKER_VERSION, child, digest
+from .release import BROWSER_VERSION, STORE, STORE_ID, STORE_URL, child, digest
 
 BROWSER_NAME = f"google-chrome-stable_{BROWSER_VERSION}-1_amd64.deb"
 BROWSER_URL = "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/" + BROWSER_NAME
 BROWSER_SHA256 = "be1a1e161419f5c8272432f6860912550d8e29985e925913fa800493a0d0c955"
-BLOCKER_NAME = f"uBOLite_{BLOCKER_VERSION}.chromium.zip"
-BLOCKER_URL = f"https://github.com/uBlockOrigin/uBOL-home/releases/download/{BLOCKER_VERSION}/{BLOCKER_NAME}"
-BLOCKER_SHA256 = "79236476535b63706749e088e0ce99bb31d3d2ff15fabb4d7e990be23d6e4613"
 
 
 def download(directory, name, url, expected, *, limit=500_000_000):
@@ -96,31 +91,19 @@ def unpack_browser(archive: Path, target: Path):
         raise StartupError("ACQUISITION_FAILED")
 
 
-def unpack_blocker(archive: Path, target: Path):
-    private_directory(target)
-    with zipfile.ZipFile(archive) as package:
-        if sum(item.file_size for item in package.infolist()) > 500_000_000:
-            raise StartupError("ACQUISITION_FAILED")
-        for item in package.infolist():
-            path = child(target, item.filename.rstrip("/"))
-            if stat.S_ISLNK(item.external_attr >> 16):
-                raise StartupError("ACQUISITION_FAILED")
-            if item.is_dir():
-                private_directory(path)
-                continue
-            private_directory(path.parent)
-            with package.open(item) as source, path.open("xb") as out:
-                shutil.copyfileobj(source, out)
-            path.chmod(0o600)
-    metadata = json.loads((target / "manifest.json").read_text())
-    if metadata["version"] != BLOCKER_VERSION or metadata.get("update_url"):
-        raise StartupError("ACQUISITION_FAILED")
+def register_linux_store(browser: Path):
+    # This external-extension directory belongs only to this private executable.
+    directory = browser / 'extensions'
+    private_directory(directory)
+    with (directory / (STORE_ID + '.json')).open('x', encoding='utf-8') as out:
+        json.dump({'external_update_url': STORE_URL}, out)
 
 
 def acquire(downloads: Path, release: Path, *, browser_artifact=None):
     if browser_artifact is None:
         browser = download(downloads, BROWSER_NAME, BROWSER_URL, BROWSER_SHA256)
         unpack_browser(browser, release / "browser")
+        register_linux_store(release / 'browser')
         provenance = {"url": BROWSER_URL, "sha256": BROWSER_SHA256,
                       "verification": "Official HTTPS distribution and pinned digest; no independent publisher signature."}
     else:
@@ -135,10 +118,4 @@ def acquire(downloads: Path, release: Path, *, browser_artifact=None):
         unpack_retail(browser, release / "browser", browser_artifact, tar_program)
         provenance = {"url": browser_artifact["url"], "sha256": browser_artifact["sha256"],
                       "verification": "Pinned installer and payload digests; valid Google Authenticode signatures."}
-    blocker = download(downloads, BLOCKER_NAME, BLOCKER_URL, BLOCKER_SHA256)
-    unpack_blocker(blocker, release / "blocker")
-    return {
-        "browser": provenance,
-        "blocker": {"url": BLOCKER_URL, "sha256": BLOCKER_SHA256,
-                    "verification": "Official upstream release; pinned published SHA-256 digest."},
-    }
+    return {'browser': provenance, 'blocker': STORE}

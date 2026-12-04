@@ -5,14 +5,14 @@ import re
 import sys
 import uuid
 
-from .acquire import BROWSER_URL, BROWSER_SHA256, BLOCKER_URL, BLOCKER_SHA256
+from .acquire import BROWSER_URL, BROWSER_SHA256
 from .config import SessionConfig
 from .errors import StartupError
 from .host import ENV_PYTHON, RENDERING, WINDOWS, target_key, windows_distribution
 from .maintenance import (MARKER, activate, prepare, recover, release_path,
                           write_json)
 from .ownership import ProfileLock
-from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DEPENDENCIES,
+from .release import (VERSION, BROWSER_VERSION, STORE, DEPENDENCIES,
                       digest, load_release)
 
 
@@ -33,8 +33,7 @@ def read_pin(path: Path, expected: str):
     if (pin["schemaVersion"] != 1 or pin["appVersion"] != VERSION
             or pin["protocolVersion"] != 1 or target["rendering"] != RENDERING
             or target["browser"] != browser
-            or pin["blocker"] != {"version": BLOCKER_VERSION, "url": BLOCKER_URL,
-                                   "sha256": BLOCKER_SHA256}
+            or pin['blocker'] != STORE
             or {row["name"]: row["version"] for row in target["wheels"]} != DEPENDENCIES):
         raise StartupError("RELEASE_INVALID")
     py = pin["python"][target["python"]]
@@ -75,8 +74,6 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
             if old_manifest.get("automaticSetup") == expected:
                 try:
                     release = load_release(old)
-                    if not (root / 'blocker/manifest.json').is_file():
-                        raise StartupError('RELEASE_INVALID')
                     if not (root / "state/blocker.json").is_file():
                         raise StartupError("BLOCKER_SETUP_REQUIRED")
                     return {"code": "OK", "release": old.release, "appVersion": VERSION,

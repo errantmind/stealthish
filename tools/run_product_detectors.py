@@ -123,7 +123,7 @@ async def subject(config, mode, visual=False):
         # Same installed environment, genuine Chrome, GPU and blocker. No identity
         # adaptation or human-input patch. Not a supported product configuration.
         from patchright.async_api import async_playwright
-        from stealthish.blocker import load_blocker
+        from stealthish.blocker import start_blocker
         from stealthish.compatibility import launch_options
         from stealthish.ownership import ProfileLock
         from stealthish.release import load_release
@@ -131,10 +131,12 @@ async def subject(config, mode, visual=False):
         with ProfileLock(config.data_dir):
             release = load_release(config)
             async with async_playwright() as runtime:
+                options = launch_options(release)
+                options['ignore_default_args'] += ['--disable-default-apps', '--disable-extensions', '--disable-background-networking']
                 context = await runtime.chromium.launch_persistent_context(
-                    str(config.data_dir / 'profile'), **launch_options(release))
+                    str(config.data_dir / 'profile'), **options)
                 try:
-                    await load_blocker(context, config, release)
+                    await start_blocker(context, config, maintenance=False, initialize=False)
                     with local_check_server() as (origin, token, receipts):
                         await check_filtering(context, origin, token, receipts)
                     yield Subject(None, context, False)
@@ -348,7 +350,6 @@ def child(run):
         rebrowser_case, additional_case, concealment_case, fixtures, concealment_fixtures,
     )
     from stealthish_lab import additional_fixtures, rebrowser_fixtures, regression_gate  # noqa: F401
-    from stealthish_lab.setup import initial_setup
     sys.path.remove(str(ROOT / 'src'))
     sys.path.remove(str(ROOT / 'tools'))
     invocation = json.loads((run / 'invocation.json').read_text())
@@ -373,7 +374,6 @@ def child(run):
                 raise PermissionError('Research path access is forbidden during the product test')
         sys.addaudithook(audit)
         config = SessionConfig.load(run / 'data/config.toml')
-        asyncio.run(initial_setup(config))
         asyncio.run(exercise(config, invocation['mode'], invocation['order'], run / 'staged', report,
                              invocation.get('visualInput', False)))
         report['status'] = 'PASS'

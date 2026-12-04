@@ -1,6 +1,4 @@
 """Disposable blocker setup and network isolation observer for detector runs."""
-import asyncio
-import json
 import selectors
 import socket
 import threading
@@ -8,32 +6,14 @@ import time
 
 
 async def initial_setup(config):
-    # Only the detector's disposable profile is configured here.
-    from stealthish.blocker import extension_call, RULESETS
-    from stealthish.compatibility import select_driver, launch_options
     from stealthish.ownership import ProfileLock
-    from stealthish.release import load_release, BLOCKER_VERSION
-    from patchright.async_api import async_playwright
-    with ProfileLock(config.data_dir):
-        release = load_release(config)
-        with select_driver(release):
-            async with async_playwright() as runtime:
-                context = await runtime.chromium.launch_persistent_context(
-                    str(config.data_dir / "profile"), **launch_options(release))
-                try:
-                    cdp = await context.browser.new_browser_cdp_session()
-                    eid = (await cdp.send("Extensions.loadUnpacked", {
-                        "path": str(config.data_dir / "blocker")}))["id"]
-                    await asyncio.sleep(1)
-                    await extension_call(context, eid, '''async ids => {
-                        await chrome.runtime.sendMessage({what:'applyRulesets',enabledRulesets:ids});
-                        await chrome.runtime.sendMessage({what:'setDefaultFilteringMode',level:2});
-                        for (const what of ['setAutoReload','setShowBlockedCount','setStrictBlockMode','setPopupBlockMode'])
-                            await chrome.runtime.sendMessage({what,state:true});
-                    }''', sorted(RULESETS))
-                    (config.data_dir / "state/blocker.json").write_text(json.dumps({"id": eid, "version": BLOCKER_VERSION}))
-                finally:
-                    await context.close()
+    from stealthish.session import BrowserSession
+    with ProfileLock(config.data_dir) as lock:
+        session = BrowserSession(config)
+        try:
+            await session._maintenance_open(lock, initialize=True)
+        finally:
+            await session.close()
 
 
 class HostCanary:

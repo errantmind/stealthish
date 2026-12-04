@@ -4,9 +4,7 @@ import asyncio
 from patchright.async_api import Error as DriverError
 
 from .errors import StartupError
-
-STORE_ID = "ddkjiahejlhfcafbddmgiahcphecmpfh"
-STORE_URL = "https://clients2.google.com/service/update2/crx"
+from .release import STORE_ID, STORE_URL
 
 
 async def blocker_policy(context):
@@ -28,10 +26,11 @@ async def blocker_policy(context):
                         return p?.ignored ? undefined : p?.value;
                     };
                     const settings = get('ExtensionSettings') || {};
-                    return {mode:settings[id]?.installation_mode, source:settings[id]?.update_url,
+                    return {settings, mode:settings[id]?.installation_mode, source:settings[id]?.update_url,
                         defaultMode:settings['*']?.installation_mode,
                         blockedByDefault:(get('ExtensionInstallBlocklist') || []).includes('*'),
                         blocked:(get('ExtensionInstallBlocklist') || []).includes(id),
+                        allowed:(get('ExtensionInstallAllowlist') || []).includes(id),
                         forced:(get('ExtensionInstallForcelist') || []).find(v => v.split(';')[0] === id)};
                 }""", STORE_ID, isolated_context=False)
                 if policy is not None:
@@ -46,20 +45,27 @@ async def blocker_policy(context):
     if mode in {"normal_installed", "force_installed"}:
         if policy.get("source") != STORE_URL:
             raise StartupError("BLOCKER_POLICY_SOURCE")
-        return "store"
+        return 'store', policy['settings']
     if mode in {"blocked", "removed"} or (not mode and policy.get("blocked")):
         raise StartupError("BLOCKER_POLICY_DENIED")
     if not mode and policy.get("forced"):
         if policy["forced"] not in {STORE_ID, f"{STORE_ID};{STORE_URL}"}:
             raise StartupError("BLOCKER_POLICY_SOURCE")
-        return "store"
-    default = policy.get("defaultMode")
-    if default in {"blocked", "removed"} or (not default and policy["blockedByDefault"]):
-        return "store-only"  # Allowlisting the ID does not trigger an installation.
-    return "bundled"
+        return 'store', policy['settings']
+    if mode not in {None, 'allowed'}:
+        raise StartupError('BLOCKER_POLICY_UNAVAILABLE')
+    if mode == 'allowed':
+        return 'allowlisted', policy['settings']
+    if policy.get('defaultMode') in {'blocked', 'removed'}:
+        raise StartupError('BLOCKER_POLICY_DENIED')
+    if policy['allowed']:
+        return 'allowlisted', policy['settings']
+    if policy['blockedByDefault']:
+        raise StartupError('BLOCKER_POLICY_DENIED')
+    return 'unmanaged', policy['settings']
 
 
-async def store_registration(context, *, wait):
+async def store_registration(context, *, wait, missing_ok=False):
     page = await context.new_page()
     try:
         async with asyncio.timeout(40 if wait else 5):
@@ -81,6 +87,8 @@ async def store_registration(context, *, wait):
     finally:
         await page.close()
     if record is None:
+        if missing_ok:
+            return None
         raise StartupError("BLOCKER_POLICY_REQUIRED")
     if not record["store"]:
         raise StartupError("BLOCKER_POLICY_SOURCE")

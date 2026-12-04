@@ -21,7 +21,7 @@ from .config import RELEASE_ID, SessionConfig
 from .errors import MESSAGES, StartupError
 from .host import ENV_PYTHON, NODE, WINDOWS, target_key, windows_distribution
 from .ownership import ProfileLock, private_directory
-from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DRIVER_VERSION,
+from .release import (VERSION, BROWSER_VERSION, STORE, DRIVER_VERSION,
                       DEPENDENCIES, child, digest, verify_files)
 
 MARKER = "state/maintenance-in-progress.json"
@@ -135,9 +135,9 @@ def prepare(data_dir: Path, name: str, *, _lock=None):
                 "platform": sys.platform, "architecture": "x86_64",
                 "browserExecutable": browser['executable'] if browser else 'chrome',
                 "browserVersion": browser['version'] if browser else BROWSER_VERSION,
-                "driverVersion": DRIVER_VERSION, "blockerVersion": BLOCKER_VERSION,
+                "driverVersion": DRIVER_VERSION, "blocker": STORE,
                 "dependencyVersions": DEPENDENCIES,
-                "files": {area: hashes(target / area) for area in ("browser", "driver", "blocker")},
+                "files": {area: hashes(target / area) for area in ("browser", "driver")},
                 "runtimeFiles": hashes(Path(__file__).parent),
                 "environmentPath": site.relative_to(target).as_posix(),
                 "environmentFiles": hashes(site), "pythonVersion": sys.version.split()[0],
@@ -382,7 +382,7 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None, _progres
         target = release_path(root, name)
         manifest = json.loads((target / "manifest.json").read_text())
         if (manifest.get("release") != name or manifest.get("schemaVersion") != 1
-                or set(manifest.get("files", {})) != {"browser", "driver", "blocker"}):
+                or set(manifest.get("files", {})) != {"browser", "driver"}):
             raise StartupError("RELEASE_INVALID")
         # Automatic setup just prepared these files under this same lock. Manual
         # activation can select an older prepared directory; audit that case here.
@@ -406,20 +406,14 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None, _progres
         if _automatic:
             record["automaticSetup"] = _automatic
         write_json(root / MARKER, record)
-        blocker = root / "blocker"
-        if blocker.exists():
-            shutil.rmtree(blocker)
-        shutil.copytree(target / "blocker", blocker)
         config = replace(old, release=name) if old else SessionConfig(root, name)
         write_file(root / "config.toml", config_bytes(config))
-        if old:
-            marker = json.loads((root / "state/blocker.json").read_text())
-            if marker.get("provider") != "store":
-                marker["version"] = manifest["blockerVersion"]
-                write_json(root / "state/blocker.json", marker)
         if _progress:
             _progress('start-browser-and-check-filtering')
         verify_startup(root, name, lock, initialize=old is None)
+        if (root / 'blocker').exists():
+            # Its settings have migrated; the closed backup retains the legacy files.
+            shutil.rmtree(root / 'blocker')
         write_json(root / "state/previous.json", record)
         launcher(root)
         (root / MARKER).unlink()

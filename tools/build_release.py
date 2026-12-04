@@ -18,10 +18,10 @@ from packaging.utils import parse_wheel_filename
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from stealthish.acquire import BROWSER_URL, BROWSER_SHA256, BLOCKER_URL, BLOCKER_SHA256  # noqa: E402
+from stealthish.acquire import BROWSER_URL, BROWSER_SHA256  # noqa: E402
 from stealthish.compatibility import SOURCE_SHA256  # noqa: E402
 from stealthish.host import windows_distribution  # noqa: E402
-from stealthish.release import VERSION, BROWSER_VERSION, BLOCKER_VERSION, DEPENDENCIES  # noqa: E402
+from stealthish.release import VERSION, BROWSER_VERSION, STORE, DEPENDENCIES  # noqa: E402
 
 
 def sha(path):
@@ -51,7 +51,7 @@ def build(wheel, output):
         "schemaVersion": 1, "appVersion": VERSION, "protocolVersion": 1,
         "app": {"filename": wheel.name, "url": base + wheel.name, "sha256": sha(wheel)},
         **tools,
-        "blocker": {"version": BLOCKER_VERSION, "url": BLOCKER_URL, "sha256": BLOCKER_SHA256},
+        "blocker": STORE,
         "driverSourceSha256": SOURCE_SHA256,
         "targets": {"linux-x64": {
             "minimumGlibc": "2.31", "rendering": "linux-vulkan",

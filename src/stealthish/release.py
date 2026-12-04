@@ -11,7 +11,7 @@ from .errors import StartupError
 
 from .host import ENV_PYTHON, NODE, RENDERING, WINDOWS, target_key, windows_distribution
 
-VERSION = "0.1.0.dev14"
+VERSION = "0.1.0.dev15"
 DRIVER_VERSION = "1.64.4"
 DEPENDENCIES = {
     "patchright": DRIVER_VERSION, "greenlet": "3.5.6", "pyee": "14.0.0", "typing-extensions": "4.16.0",
@@ -21,7 +21,9 @@ DEPENDENCIES = {
     "regex": "2026.11.9", "tld": "0.13.2", "tzdata": "2026.6", "tzlocal": "5.4.5", "urllib3": "2.8.0",
 }
 BROWSER_VERSION = "156.0.8078.79"
-BLOCKER_VERSION = "2026.1103.1743"
+STORE_ID = 'ddkjiahejlhfcafbddmgiahcphecmpfh'
+STORE_URL = 'https://clients2.google.com/service/update2/crx'
+STORE = {'id': STORE_ID, 'updateUrl': STORE_URL, 'provider': 'store'}
 
 
 def digest(path: Path) -> str:
@@ -88,7 +90,7 @@ def load_release(config, *, _maintenance=False, audit=False) -> Release:
         root = child(config.data_dir / "releases", config.release)
         data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         expected = {"schemaVersion", "release", "appVersion", "platform", "architecture",
-                    "driverVersion", "browserVersion", "blockerVersion", "browserExecutable",
+                    "driverVersion", "browserVersion", "blocker", "browserExecutable",
                     "files", "runtimeFiles", "dependencyVersions", "provenance", "validation"}
         environment = {"environmentPath", "environmentFiles", "pythonVersion"}
         optional = {"automaticSetup"}
@@ -109,7 +111,7 @@ def load_release(config, *, _maintenance=False, audit=False) -> Release:
             raise ValueError()
         if (data["appVersion"] != VERSION or data["driverVersion"] != DRIVER_VERSION
                 or version("patchright") != DRIVER_VERSION
-                or data["blockerVersion"] != BLOCKER_VERSION):
+                or data['blocker'] != STORE):
             raise ValueError()
         target_key()
         if data["platform"] != sys.platform or data["architecture"] != "x86_64" or config.rendering != RENDERING:
@@ -117,7 +119,7 @@ def load_release(config, *, _maintenance=False, audit=False) -> Release:
         browser = windows_distribution()["target"]["browser"] if WINDOWS else {"version": BROWSER_VERSION, "executable": "chrome"}
         if data["browserVersion"] != browser["version"] or data["browserExecutable"] != browser["executable"]:
             raise ValueError()
-        if set(data["files"]) != {"browser", "driver", "blocker"}:
+        if set(data["files"]) != {"browser", "driver"}:
             raise ValueError()
         if audit:
             for area, entries in data['files'].items():
@@ -128,7 +130,7 @@ def load_release(config, *, _maintenance=False, audit=False) -> Release:
                 raise ValueError()
         release = Release(root, data)
         if not all(path.is_file() for path in (release.executable, release.node,
-                root / 'driver/package/cli.js', root / 'driver/package/lib/coreBundle.js', root / 'blocker/manifest.json')):
+                root / 'driver/package/cli.js', root / 'driver/package/lib/coreBundle.js')):
             raise ValueError()
         return release
     except (ValueError, TypeError, KeyError, OSError):

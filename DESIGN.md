@@ -17,7 +17,7 @@ Use uBlock Origin or uBlock Origin Lite; the current release uses Lite. Load ver
 
 ## Installation and maintenance
 
-At backend startup, the extension discovers the most recently published Stealthish release, including prereleases, and verifies the manifest and wheel against GitHub's asset digests. That manifest pins the complete component set. Setup acquires official uv when needed, managed Python, dependencies, browser, and blocker. Repair uses a separate release directory. Activation retains exclusive ownership and matching profile recovery.
+At backend startup, the extension discovers the most recently published Stealthish release, including prereleases, and verifies the manifest and wheel against GitHub's asset digests. The manifest pins uv, Python, dependencies, and the browser. It selects uBlock Origin Lite by its Chrome Web Store ID and update URL. Chrome manages the blocker version. Setup verifies the enabled Store registration, settings, and filtering before browsing. Repair uses a separate release directory. Activation retains exclusive ownership and matching profile recovery.
 
 Running sessions retain their release until restart. Components have no independent latest-version lookup; there is no background updater or checkout fallback. Release discovery and setup failures stop startup without silently selecting an older release. See `docs/automatic-setup-plan.md`, `docs/publishing.md`, and `docs/manual-updates.md`.
 

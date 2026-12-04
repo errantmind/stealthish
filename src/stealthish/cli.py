@@ -40,8 +40,8 @@ def status(config):
                 "profileBusy": busy, "platform": release.metadata["platform"],
                 "appVersion": release.metadata["appVersion"],
                 "browserVersion": release.metadata["browserVersion"],
-                "blockerVersion": blocker.get("version", release.metadata["blockerVersion"]),
-                "blockerProvider": blocker.get("provider", "bundled"),
+                "blockerVersion": blocker.get("version", "not installed"),
+                "blockerProvider": blocker.get("provider", "store"),
                 "validation": release.metadata["validation"],
                 "blockerConfigured": (config.data_dir / "state/blocker.json").is_file()}
     finally:
