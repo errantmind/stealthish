@@ -9,9 +9,9 @@ import sys
 
 from .errors import StartupError
 
-from .host import NODE, RENDERING, WINDOWS, target_key, windows_distribution
+from .host import ENV_PYTHON, NODE, RENDERING, WINDOWS, target_key, windows_distribution
 
-VERSION = "0.1.0.dev13"
+VERSION = "0.1.0.dev14"
 DRIVER_VERSION = "1.64.4"
 DEPENDENCIES = {
     "patchright": DRIVER_VERSION, "greenlet": "3.5.6", "pyee": "14.0.0", "typing-extensions": "4.16.0",
@@ -81,7 +81,7 @@ class Release:
         return self.root / "driver" / NODE
 
 
-def load_release(config, *, _maintenance=False) -> Release:
+def load_release(config, *, _maintenance=False, audit=False) -> Release:
     try:
         if not _maintenance and (config.data_dir / "state/maintenance-in-progress.json").exists():
             raise StartupError("MAINTENANCE_REQUIRED")
@@ -98,7 +98,11 @@ def load_release(config, *, _maintenance=False) -> Release:
         if environment <= data.keys():
             if data["pythonVersion"] != sys.version.split()[0]:
                 raise ValueError()
-            verify_files(child(root, data["environmentPath"]), data["environmentFiles"], ignore_bytecode=True)
+            site = child(root, data['environmentPath'])
+            if not (site / 'stealthish/__main__.py').is_file() or not (root / 'env' / ENV_PYTHON).is_file():
+                raise ValueError()
+            if audit:
+                verify_files(site, data['environmentFiles'], ignore_bytecode=True)
         if data["dependencyVersions"] != DEPENDENCIES or any(
             version(name) != expected for name, expected in DEPENDENCIES.items()
         ):
@@ -115,22 +119,16 @@ def load_release(config, *, _maintenance=False) -> Release:
             raise ValueError()
         if set(data["files"]) != {"browser", "driver", "blocker"}:
             raise ValueError()
-        for area, entries in data["files"].items():
-            verify_files(root / area, entries)
-        # Code bytes must match the selected release, including vendored input.
-        package = Path(__file__).parent
-        actual = {p.relative_to(package).as_posix() for p in package.rglob("*")
-                  if p.is_file() and "__pycache__" not in p.parts}
-        if actual != set(data["runtimeFiles"]):
-            raise ValueError()
-        for name, expected_hash in data["runtimeFiles"].items():
-            if digest(child(package, name)) != expected_hash:
-                raise ValueError()
+        if audit:
+            for area, entries in data['files'].items():
+                verify_files(root / area, entries)
+            verify_files(Path(__file__).parent, data['runtimeFiles'], ignore_bytecode=True)
         for key in ("provenance", "validation"):
             if not isinstance(data[key], dict) or not data[key]:
                 raise ValueError()
         release = Release(root, data)
-        if not release.executable.is_file() or not release.node.is_file():
+        if not all(path.is_file() for path in (release.executable, release.node,
+                root / 'driver/package/cli.js', root / 'driver/package/lib/coreBundle.js', root / 'blocker/manifest.json')):
             raise ValueError()
         return release
     except (ValueError, TypeError, KeyError, OSError):

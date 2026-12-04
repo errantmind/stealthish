@@ -3,12 +3,12 @@ from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from importlib import metadata
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import shlex
-import stat
 import subprocess
 import sys
 import sysconfig
@@ -180,32 +180,6 @@ def copy_state(source, target):
         shutil.copy2(source, target)
 
 
-def sync_tree(root):
-    """Finish backup writes before recording that active state may change."""
-    for directory, _, files in os.walk(root, followlinks=False, topdown=False):
-        for name in files:
-            path = Path(directory) / name
-            if not path.is_symlink():
-                # FlushFileBuffers needs write access. Change only the backup copy,
-                # and retain its read-only attribute when the flush is complete.
-                readonly = WINDOWS and not (path.stat().st_mode & stat.S_IWRITE)
-                if readonly:
-                    path.chmod(stat.S_IREAD | stat.S_IWRITE)
-                try:
-                    with path.open('r+b' if WINDOWS else 'rb') as source:
-                        os.fsync(source.fileno())
-                finally:
-                    if readonly:
-                        path.chmod(stat.S_IREAD)
-        if WINDOWS:
-            continue  # Directory descriptors are POSIX-only. The selection record uses write-through replacement.
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
 def stamp():
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 
@@ -235,23 +209,61 @@ def backup(root):
     saved = root / "recovery" / stamp()
     private_directory(saved)
     names = ("profile", "blocker", "config.toml", "state/blocker.json")
-    present = []
+    present, recorded = [], {}
+    profile = root / 'profile'
+
+    def ignore_cache(directory, entries):
+        parent = Path(directory)
+        if parent.parent == profile and (parent.name == 'Default' or
+                (parent.name.startswith('Profile ') and parent.name[8:].isdecimal())):
+            return {'Cache', 'Code Cache', 'GPUCache'}.intersection(entries)
+        return ()
+
+    def copy_file(source, destination):
+        # Compute the recovery digest from the same bytes we copy. Don't reopen either file.
+        source, destination = Path(source), Path(destination)
+        if not source.is_file() or source.is_symlink():
+            raise StartupError('BACKUP_FAILED')
+        checksum = hashlib.sha256()
+        with source.open('rb') as src, destination.open('xb') as out:
+            while block := src.read(1024 * 1024):
+                out.write(block)
+                checksum.update(block)
+            out.flush()
+            os.fsync(out.fileno())
+        shutil.copystat(source, destination)
+        recorded[destination.relative_to(saved).as_posix()] = {'sha256': checksum.hexdigest()}
+        return destination
+
     try:
         for name in names:
             source = root / name
-            if source.exists():
-                copy_state(source, saved / name)
-                present.append(name)
-        recorded = inventory(saved)
-        # Compare each source with its copy before any active state changes.
-        for name in present:
-            source, copied = root / name, saved / name
+            if source.is_symlink():
+                raise StartupError('BACKUP_FAILED')
+            if not source.exists():
+                continue
+            destination = saved / name
             if source.is_dir():
-                if inventory(source) != inventory(copied):
-                    raise StartupError("BACKUP_FAILED")
-            elif digest(source) != digest(copied):
-                raise StartupError("BACKUP_FAILED")
-        sync_tree(saved)
+                shutil.copytree(source, destination, symlinks=True, copy_function=copy_file,
+                                ignore=ignore_cache if source == profile else None)
+            else:
+                private_directory(destination.parent)
+                copy_file(source, destination)
+            present.append(name)
+        # Keep the existing recovery format, including empty directories and links.
+        for directory, dirs, files in os.walk(saved, topdown=False):
+            parent = Path(directory)
+            for entry in (*dirs, *files):
+                path = parent / entry
+                key = path.relative_to(saved).as_posix()
+                if key not in recorded:
+                    recorded[key] = {'link': os.readlink(path)} if path.is_symlink() else {'directory': True}
+            if not WINDOWS:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         write_json(saved / "backup.json", {"present": present, "files": recorded})
     except BaseException:
         # Keep an incomplete copy for inspection; it is never selected for recovery.
@@ -361,7 +373,7 @@ except (OSError, KeyError, ValueError):
     (root / "stealthish").chmod(0o700)
 
 
-def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
+def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None, _progress=None):
     target_key()
     root = data_dir.expanduser().resolve()
     with (nullcontext(_lock) if _lock else ProfileLock(root)) as lock:
@@ -372,12 +384,12 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
         if (manifest.get("release") != name or manifest.get("schemaVersion") != 1
                 or set(manifest.get("files", {})) != {"browser", "driver", "blocker"}):
             raise StartupError("RELEASE_INVALID")
-        # Verify candidate files before changing the active installation.
-        for area, files in manifest["files"].items():
-            if area not in {"browser", "driver", "blocker"}:
-                raise StartupError("RELEASE_INVALID")
-            verify_files(target / area, files)
-        verify_files(child(target, manifest["environmentPath"]), manifest["environmentFiles"], ignore_bytecode=True)
+        # Automatic setup just prepared these files under this same lock. Manual
+        # activation can select an older prepared directory; audit that case here.
+        if not _automatic:
+            for area, files in manifest['files'].items():
+                verify_files(target / area, files)
+            verify_files(child(target, manifest['environmentPath']), manifest['environmentFiles'], ignore_bytecode=True)
         old = SessionConfig.load(root / "config.toml") if (root / "config.toml").exists() else None
         if old:
             if old.data_dir != root or old.release == name:
@@ -387,6 +399,8 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
                 raise StartupError('PROFILE_DOWNGRADE_BLOCKED')
         if not old and ((root / "profile").exists() and any((root / "profile").iterdir())):
             raise StartupError("INVALID_CONFIG")
+        if _progress:
+            _progress('back-up-saved-profile')
         record = backup(root)
         record.update({"candidate": name, "previous": old.release if old else None})
         if _automatic:
@@ -403,6 +417,8 @@ def activate(data_dir: Path, name: str, *, _lock=None, _automatic=None):
             if marker.get("provider") != "store":
                 marker["version"] = manifest["blockerVersion"]
                 write_json(root / "state/blocker.json", marker)
+        if _progress:
+            _progress('start-browser-and-check-filtering')
         verify_startup(root, name, lock, initialize=old is None)
         write_json(root / "state/previous.json", record)
         launcher(root)

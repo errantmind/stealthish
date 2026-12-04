@@ -13,7 +13,7 @@ from .maintenance import (MARKER, activate, prepare, recover, release_path,
                           write_json)
 from .ownership import ProfileLock
 from .release import (VERSION, BROWSER_VERSION, BLOCKER_VERSION, DEPENDENCIES,
-                      digest, load_release, verify_files)
+                      digest, load_release)
 
 
 def progress(stage):
@@ -75,7 +75,8 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
             if old_manifest.get("automaticSetup") == expected:
                 try:
                     release = load_release(old)
-                    verify_files(root / "blocker", release.metadata["files"]["blocker"], allow_metadata=True)
+                    if not (root / 'blocker/manifest.json').is_file():
+                        raise StartupError('RELEASE_INVALID')
                     if not (root / "state/blocker.json").is_file():
                         raise StartupError("BLOCKER_SETUP_REQUIRED")
                     return {"code": "OK", "release": old.release, "appVersion": VERSION,
@@ -91,9 +92,8 @@ def ensure(data_dir: Path, manifest: Path, expected: str):
         metadata = json.loads(path.read_text())
         metadata["automaticSetup"] = expected
         write_json(path, metadata)
-        progress("activate-and-check-filtering")
         try:
-            activate(root, name, _lock=lock, _automatic=expected)
+            activate(root, name, _lock=lock, _automatic=expected, _progress=progress)
         except BaseException:
             # Restore only a marker made by this activation. No page request has
             # been submitted. Keep failed state through the existing recovery path.

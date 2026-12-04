@@ -103,7 +103,6 @@ async def load_blocker(context, config, release):
         raise StartupError("BLOCKER_SETUP_REQUIRED")
     try:
         expected = json.loads(marker.read_text())
-        verify_files(path, release.metadata["files"]["blocker"], allow_metadata=True)
         manifest = json.loads((path / "manifest.json").read_text())
         if manifest["version"] != BLOCKER_VERSION or manifest.get("update_url"):
             raise ValueError()

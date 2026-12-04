@@ -13,7 +13,7 @@ from .errors import StealthishError
 from .host import ENV_PYTHON, WINDOWS
 from .ownership import ProfileLock
 from .protocol import CAPABILITIES, MAX_LINE, Request, Result
-from .release import child, load_release, verify_files
+from .release import child, load_release
 from .session import BrowserSession
 
 
@@ -33,7 +33,7 @@ def status(config):
         busy = True
     try:
         # No browser launch, driver connection, or profile/site-data access.
-        release = load_release(config)
+        release = load_release(config, audit=True)
         marker = config.data_dir / "state/blocker.json"
         blocker = json.loads(marker.read_bytes()) if marker.is_file() else {}
         return {"schemaVersion": 1, "code": "OK", "capabilities": CAPABILITIES, "release": config.release,
@@ -123,9 +123,9 @@ def selected_environment(config, argv):
     root = child(config.data_dir / "releases", config.release)
     environment = root / "env"
     if environment.is_dir() and Path(sys.prefix).resolve() != environment.resolve():
-        manifest = json.loads((root / "manifest.json").read_text())
-        verify_files(child(root, manifest["environmentPath"]), manifest["environmentFiles"], ignore_bytecode=True)
         python = environment / ENV_PYTHON
+        if not python.is_file():
+            raise StealthishError('RELEASE_INVALID')
         command = [str(python), '-I', '-B', '-m', 'stealthish', *argv]
         if WINDOWS:
             import subprocess
