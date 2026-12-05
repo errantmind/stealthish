@@ -99,6 +99,21 @@ def register_linux_store(browser: Path):
         json.dump({'external_update_url': STORE_URL}, out)
 
 
+def register_windows_store(browser: Path, executable: str):
+    # Chrome reads this file at first run. Keep it inside the hashed release.
+    path = child(browser, executable).with_name('initial_preferences')
+    with path.open('x', encoding='utf-8') as out:
+        json.dump({
+            'initial_extensions': {'provider_name': 'Stealthish', 'list': [STORE_ID]},
+            'distribution': {
+                'skip_first_run_ui': True,
+                'import_bookmarks': False, 'import_history': False, 'import_search_engine': False,
+                'do_not_create_desktop_shortcut': True, 'do_not_create_quick_launch_shortcut': True,
+                'do_not_create_taskbar_shortcut': True, 'suppress_first_run_default_browser_prompt': True,
+            },
+        }, out)
+
+
 def acquire(downloads: Path, release: Path, *, browser_artifact=None):
     if browser_artifact is None:
         browser = download(downloads, BROWSER_NAME, BROWSER_URL, BROWSER_SHA256)
@@ -116,6 +131,7 @@ def acquire(downloads: Path, release: Path, *, browser_artifact=None):
                            browser_artifact["url"], browser_artifact["sha256"], limit=browser_artifact["size"])
         tar_program = Path(os.environ["SystemRoot"]) / "System32/tar.exe"
         unpack_retail(browser, release / "browser", browser_artifact, tar_program)
+        register_windows_store(release / 'browser', browser_artifact['executable'])
         provenance = {"url": browser_artifact["url"], "sha256": browser_artifact["sha256"],
                       "verification": "Pinned installer and payload digests; valid Google Authenticode signatures."}
     return {'browser': provenance, 'blocker': STORE}

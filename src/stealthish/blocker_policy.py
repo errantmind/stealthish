@@ -26,7 +26,7 @@ async def blocker_policy(context):
                         return p?.ignored ? undefined : p?.value;
                     };
                     const settings = get('ExtensionSettings') || {};
-                    return {settings, mode:settings[id]?.installation_mode, source:settings[id]?.update_url,
+                    return {mode:settings[id]?.installation_mode, source:settings[id]?.update_url,
                         defaultMode:settings['*']?.installation_mode,
                         blockedByDefault:(get('ExtensionInstallBlocklist') || []).includes('*'),
                         blocked:(get('ExtensionInstallBlocklist') || []).includes(id),
@@ -42,30 +42,32 @@ async def blocker_policy(context):
         await page.close()
 
     mode = policy.get("mode")
+    if policy.get('source') not in {None, STORE_URL}:
+        raise StartupError('BLOCKER_POLICY_SOURCE')
     if mode in {"normal_installed", "force_installed"}:
         if policy.get("source") != STORE_URL:
             raise StartupError("BLOCKER_POLICY_SOURCE")
-        return 'store', policy['settings']
+        return 'store'
     if mode in {"blocked", "removed"} or (not mode and policy.get("blocked")):
         raise StartupError("BLOCKER_POLICY_DENIED")
     if not mode and policy.get("forced"):
         if policy["forced"] not in {STORE_ID, f"{STORE_ID};{STORE_URL}"}:
             raise StartupError("BLOCKER_POLICY_SOURCE")
-        return 'store', policy['settings']
+        return 'store'
     if mode not in {None, 'allowed'}:
         raise StartupError('BLOCKER_POLICY_UNAVAILABLE')
     if mode == 'allowed':
-        return 'allowlisted', policy['settings']
+        return 'allowlisted'
     if policy.get('defaultMode') in {'blocked', 'removed'}:
         raise StartupError('BLOCKER_POLICY_DENIED')
     if policy['allowed']:
-        return 'allowlisted', policy['settings']
+        return 'allowlisted'
     if policy['blockedByDefault']:
         raise StartupError('BLOCKER_POLICY_DENIED')
-    return 'unmanaged', policy['settings']
+    return 'unmanaged'
 
 
-async def store_registration(context, *, wait, missing_ok=False):
+async def _store_record(context, *, wait):
     page = await context.new_page()
     try:
         async with asyncio.timeout(40 if wait else 5):
@@ -74,7 +76,7 @@ async def store_registration(context, *, wait, missing_ok=False):
                 record = await page.evaluate("""id => {
                     const e = JSON.parse(document.body.innerText).find(e => e.id === id);
                     return e ? {status:e.registry_status, store:e.creation_flags.includes('FROM_WEBSTORE'),
-                        disabled:e.disable_reasons.length > 0, version:e.version,
+                        reasons:e.disable_reasons, version:e.version,
                         allHosts:e.permissions?.active?.explicit_hosts?.includes('<all_urls>')} : null;
                 }""", STORE_ID)
                 if record is not None or not wait:
@@ -86,13 +88,43 @@ async def store_registration(context, *, wait, missing_ok=False):
         raise StartupError("BLOCKER_SETTINGS_UNAVAILABLE") from None
     finally:
         await page.close()
+    if record is not None and not record['store']:
+        raise StartupError('BLOCKER_POLICY_SOURCE')
+    return record
+
+
+async def enable_initial_store(context):
+    # Only called after this installation observed the ID absent in its new profile.
+    record = await _store_record(context, wait=True)
+    if record['status'] == 'ENABLED' and record['reasons'] == []:
+        return
+    if record['status'] != 'DISABLED' or record['reasons'] != ['DISABLE_EXTERNAL_EXTENSION']:
+        raise StartupError('BLOCKER_DISABLED')
+    page = await context.new_page()
+    try:
+        async with asyncio.timeout(8):
+            await page.goto('chrome://extensions/', wait_until='domcontentloaded')
+            await page.evaluate("""async id => {
+                if (location.href !== 'chrome://extensions/') throw Error('Unexpected page');
+                await new Promise((resolve, reject) => chrome.management.setEnabled(id, true, () => {
+                    if (chrome.runtime.lastError) reject(Error('Extension not enabled'));
+                    else resolve();
+                }));
+            }""", STORE_ID, isolated_context=False)
+    except (DriverError, TimeoutError):
+        raise StartupError('BLOCKER_DISABLED') from None
+    finally:
+        await page.close()
+    # start_blocker independently reads the registration and checks status and grants.
+
+
+async def store_registration(context, *, wait, missing_ok=False):
+    record = await _store_record(context, wait=wait)
     if record is None:
         if missing_ok:
             return None
-        raise StartupError("BLOCKER_POLICY_REQUIRED")
-    if not record["store"]:
-        raise StartupError("BLOCKER_POLICY_SOURCE")
-    if record["disabled"] or record["status"] != "ENABLED":
+        raise StartupError('BLOCKER_NOT_INSTALLED')
+    if record['reasons'] != [] or record['status'] != 'ENABLED':
         raise StartupError("BLOCKER_DISABLED")
     if not record.get("allHosts"):
         raise StartupError("BLOCKER_PERMISSIONS")

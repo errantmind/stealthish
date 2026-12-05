@@ -6,9 +6,8 @@ import tempfile
 from urllib.parse import urlsplit
 
 from .blocker import start_blocker
-from .blocker_policy import blocker_policy, store_registration
+from .blocker_policy import blocker_policy, enable_initial_store, store_registration
 from .host import WINDOWS
-from .store_policy import provision_allowlisted_store
 from .compatibility import identity_payload, launch_options, select_driver
 from .config import SessionConfig
 from .errors import StartupError, StealthishError
@@ -102,33 +101,34 @@ class BrowserSession:
                 options = launch_options(self.release, payload, headless=self.config.headless)
                 options['ignore_default_args'] += ['--disable-background-networking', '--disable-default-apps', '--disable-extensions']
                 launch = self._runtime.chromium.launch_persistent_context
-                profile = str(self.config.data_dir / 'profile')
-                with contextlib.ExitStack() as install:
-                    self._context = await launch(profile, **options)
-                    policy, settings = await blocker_policy(self._context)
-                    if WINDOWS and self._maintenance and policy != 'store':
-                        present = await store_registration(self._context, wait=False, missing_ok=True)
-                        if present is None:
-                            if policy != 'allowlisted':
-                                raise StartupError('BLOCKER_POLICY_REQUIRED')
-                            await self._context.close()
-                            self._context = None
-                            expected = install.enter_context(provision_allowlisted_store(settings))
-                            self._context = await launch(profile, **options)
-                            if await blocker_policy(self._context) != ('store', expected):
-                                raise StartupError('BLOCKER_POLICY_INEFFECTIVE')
-                    self._context.set_default_timeout(self.config.action_timeout * 1000)
-                    cdp = await self._context.browser.new_browser_cdp_session()
-                    try:
-                        await cdp.send('Stealthish.setIdentity', payload)
-                        await start_blocker(self._context, self.config, maintenance=self._maintenance,
-                                            initialize=self._initialize)
-                        self._initialize = False
-                        await check_filtering(self._context, origin, token, receipts)
-                        if (await cdp.send('Stealthish.identityStatus'))['errors']:
-                            raise StartupError('INCOMPATIBLE_DRIVER')
-                    finally:
-                        await cdp.detach()
+                profile = self.config.data_dir / 'profile'
+                # First-run processing can replace Default/Preferences. Check emptiness under
+                # the profile lock before the probe launch creates any Chrome files.
+                fresh_windows_install = WINDOWS and self._maintenance and self._initialize and not any(profile.iterdir())
+                self._context = await launch(str(profile), **options)
+                policy = await blocker_policy(self._context)
+                if WINDOWS and self._maintenance and policy in {'allowlisted', 'unmanaged'}:
+                    present = await store_registration(self._context, wait=False, missing_ok=fresh_windows_install)
+                    if fresh_windows_install and present is None:
+                        await self._context.close()
+                        self._context = None
+                        # Headless Chrome still adds --no-first-run. Override it for this launch only.
+                        first_options = {**options, 'args': [*options['args'], '--force-first-run']}
+                        self._context = await launch(str(profile), **first_options)
+                        if await blocker_policy(self._context) in {'allowlisted', 'unmanaged'}:
+                            await enable_initial_store(self._context)
+                self._context.set_default_timeout(self.config.action_timeout * 1000)
+                cdp = await self._context.browser.new_browser_cdp_session()
+                try:
+                    await cdp.send('Stealthish.setIdentity', payload)
+                    await start_blocker(self._context, self.config, maintenance=self._maintenance,
+                                        initialize=self._initialize)
+                    self._initialize = False
+                    await check_filtering(self._context, origin, token, receipts)
+                    if (await cdp.send('Stealthish.identityStatus'))['errors']:
+                        raise StartupError('INCOMPATIBLE_DRIVER')
+                finally:
+                    await cdp.detach()
         # Do not expose extension setup or local startup pages to callers.
         for page in list(self._context.pages):
             await page.close()
