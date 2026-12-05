@@ -1,0 +1,371 @@
+//! Bounded observations and their lifetimes. No arbitrary page scripts on the wire.
+use crate::data::*;
+use arrayvec::ArrayString;
+use playwright_rs::{
+    Animations, Caret, Page, Scale, ScreenshotClip, ScreenshotOptions,
+    protocol::{AriaSnapshotMode, AriaSnapshotOptions},
+};
+use serde_json::{Value, json};
+use std::fmt::Write;
+
+pub fn number(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
+    match p.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or(Fault("INVALID_REQUEST")),
+    }
+}
+pub fn flag(p: &Value, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or(Fault("INVALID_REQUEST")),
+    }
+}
+pub fn string<'a>(p: &'a Value, key: &str, max: usize) -> Result<&'a str> {
+    p[key]
+        .as_str()
+        .filter(|s| s.len() <= max && !s.contains('\0'))
+        .ok_or(Fault("INVALID_REQUEST"))
+}
+
+pub struct Observations {
+    nonce: ArrayString<32>,
+    references: Vec<ArrayString<48>>,
+    document: Option<Value>,
+    image: Option<(ArrayString<32>, Value, [f64; 4], u32, u32)>,
+}
+impl Default for Observations {
+    fn default() -> Self {
+        Self {
+            nonce: ArrayString::new(),
+            references: Vec::with_capacity(8192),
+            document: None,
+            image: None,
+        }
+    }
+}
+impl Observations {
+    pub fn invalidate(&mut self) {
+        self.nonce.clear();
+        self.references.clear();
+        self.document = None;
+        self.image = None;
+    }
+    pub async fn snapshot(&mut self, page: &Page, boxes: bool, buffer: &mut String) -> Result<()> {
+        self.invalidate();
+        buffer.clear();
+        self.nonce = identifier()?;
+        let before: Value = page
+            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
+            .await?;
+        let text = page
+            .aria_snapshot(
+                AriaSnapshotOptions::default()
+                    .mode(AriaSnapshotMode::Ai)
+                    .boxes(boxes),
+            )
+            .await?;
+        if text.len() > FULL_TEXT_BYTES {
+            return Err(Fault("CONTENT_LIMIT"));
+        }
+        let mut redact = None;
+        for (index, line) in text.lines().enumerate() {
+            if index > 120000 {
+                return Err(Fault("CONTENT_LIMIT"));
+            }
+            let leading = line.len() - line.trim_start().len();
+            let node = line.trim_start();
+            if redact.is_some_and(|indent| leading <= indent) {
+                redact = None;
+            }
+            let value_field = ["textbox", "searchbox", "spinbutton", "combobox"]
+                .iter()
+                .any(|role| {
+                    node.strip_prefix("- ")
+                        .and_then(|n| n.strip_prefix(role))
+                        .is_some_and(|s| s.is_empty() || s.starts_with([' ', ':']))
+                });
+            if buffer.len() + line.len() + 20 > FULL_TEXT_BYTES {
+                return Err(Fault("CONTENT_LIMIT"));
+            }
+            if redact.is_some() {
+                buffer.push_str(&line[..leading]);
+                buffer.push_str("- [value omitted]\n");
+                continue;
+            }
+            if value_field {
+                redact = Some(leading);
+            }
+            // Only unquoted node metadata can contain a real reference. Colons
+            // in labels such as "Step 1: Email" must not hide the field's ref.
+            let bytes = line.as_bytes();
+            let (mut quoted, mut escaped) = (false, false);
+            let (mut start, mut end) = (0, line.len());
+            let mut hidden = false;
+            for (at, byte) in bytes.iter().copied().enumerate() {
+                if at < start {
+                    continue;
+                }
+                if quoted {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        quoted = false;
+                    }
+                    continue;
+                }
+                if byte == b'"' {
+                    quoted = true;
+                    continue;
+                }
+                if byte == b':' && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace) {
+                    if value_field {
+                        end = at + 1;
+                        hidden = true;
+                    }
+                    break;
+                }
+                if byte != b'[' || !bytes[at..].starts_with(b"[ref=") {
+                    continue;
+                }
+                let raw_start = at + 5;
+                let Some(length) = bytes[raw_start..].iter().take(49).position(|b| *b == b']')
+                else {
+                    continue;
+                };
+                let raw = &line[raw_start..raw_start + length];
+                if raw.is_empty()
+                    || !raw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                {
+                    continue;
+                }
+                if self.references.len() == 8192 || buffer.len() + at - start + 64 > FULL_TEXT_BYTES
+                {
+                    return Err(Fault("CONTENT_LIMIT"));
+                }
+                self.references
+                    .push(ArrayString::from(raw).expect("bounded reference"));
+                buffer.push_str(&line[start..at]);
+                write!(buffer, "[ref={}.{}]", self.nonce, self.references.len() - 1)
+                    .expect("string write");
+                start = raw_start + length + 1;
+            }
+            if buffer.len() + end - start + 20 > FULL_TEXT_BYTES {
+                return Err(Fault("CONTENT_LIMIT"));
+            }
+            buffer.push_str(&line[start..end]);
+            if hidden {
+                buffer.push_str(" [value omitted]");
+            }
+            buffer.push('\n');
+        }
+        let after: Value = page
+            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
+            .await?;
+        if before != after {
+            self.invalidate();
+            return Err(Fault("STALE_REFERENCE"));
+        }
+        self.document = Some(before);
+        Ok(())
+    }
+    pub async fn resolve(&self, page: &Page, id: &str) -> Result<ArrayString<64>> {
+        let (generation, index) = id.split_once('.').ok_or(Fault("STALE_REFERENCE"))?;
+        if self.nonce.is_empty() || generation != self.nonce.as_str() {
+            return Err(Fault("STALE_REFERENCE"));
+        }
+        let raw = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| self.references.get(i))
+            .ok_or(Fault("STALE_REFERENCE"))?;
+        let current: Value = page
+            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
+            .await?;
+        if self.document.as_ref() != Some(&current) {
+            return Err(Fault("STALE_REFERENCE"));
+        }
+        let mut selector = ArrayString::new();
+        write!(selector, "aria-ref={raw}").expect("bounded reference");
+        Ok(selector)
+    }
+    pub async fn capture(
+        &mut self,
+        page: &Page,
+        params: &Value,
+        artifacts: &mut Artifacts,
+    ) -> Result<Value> {
+        self.image = None;
+        let full = flag(params, "fullPage")?;
+        let geometry: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        let get = |i: usize| {
+            geometry[i]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or(Fault("INVALID_OBSERVATION"))
+        };
+        let view = [get(0)?, get(1)?];
+        let mut rect = [0.0, 0.0, view[0], view[1]];
+        let mut options = ScreenshotOptions::builder()
+            .scale(Scale::Css)
+            .caret(Caret::Initial)
+            .animations(Animations::Allow)
+            .full_page(full)
+            .timeout(10000.0);
+        if full && get(6)? * get(7)? > 40_000_000.0 {
+            return Err(Fault("CONTENT_LIMIT"));
+        }
+        if let Some(clip) = params.get("clip") {
+            if full {
+                return Err(Fault("INVALID_REQUEST"));
+            }
+            for (index, key) in ["x", "y", "width", "height"].iter().enumerate() {
+                rect[index] = clip[key]
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or(Fault("INVALID_REQUEST"))?;
+            }
+            if rect[0] < 0.0
+                || rect[1] < 0.0
+                || rect[2] <= 0.0
+                || rect[3] <= 0.0
+                || rect[0] + rect[2] > view[0]
+                || rect[1] + rect[3] > view[1]
+            {
+                return Err(Fault("INVALID_REQUEST"));
+            }
+            // Stock Playwright clips a non-full-page screenshot to the viewport.
+            // Adding the document scroll offset would crop a different point.
+            options = options.clip(ScreenshotClip {
+                x: rect[0],
+                y: rect[1],
+                width: rect[2],
+                height: rect[3],
+            });
+        }
+        let png = page.screenshot(options.build()).await?;
+        if png.len() < 24 || png.len() > 8 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(Fault("CONTENT_LIMIT"));
+        }
+        let width = u32::from_be_bytes(png[16..20].try_into().expect("PNG dimension"));
+        let height = u32::from_be_bytes(png[20..24].try_into().expect("PNG dimension"));
+        let after: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        if geometry != after || width == 0 || height == 0 {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        let artifact = artifacts.save(&png, "png")?;
+        let image = if full {
+            None
+        } else {
+            let id = identifier()?;
+            self.image = Some((id, after, rect, width, height));
+            Some(id)
+        };
+        Ok(json!({
+            "path": artifact["path"], "format": "png", "mimeType": "image/png",
+            "imageId": image.as_ref().map(|v| v.as_str()), "width": width, "height": height,
+            "fullPage": full, "coordinateSpace": "image",
+            "viewportRect": if full {Value::Null} else {json!({"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]})}
+        }))
+    }
+    pub async fn point(&self, page: &Page, params: &Value) -> Result<(f64, f64)> {
+        let (id, geometry, rect, width, height) =
+            self.image.as_ref().ok_or(Fault("STALE_IMAGE"))?;
+        if params["imageId"].as_str() != Some(id.as_str()) {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        if &now != geometry {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        let x = params["x"]
+            .as_f64()
+            .filter(|x| (0.0..f64::from(*width)).contains(x))
+            .ok_or(Fault("INVALID_REQUEST"))?;
+        let y = params["y"]
+            .as_f64()
+            .filter(|y| (0.0..f64::from(*height)).contains(y))
+            .ok_or(Fault("INVALID_REQUEST"))?;
+        Ok((
+            rect[0] + x * rect[2] / f64::from(*width),
+            rect[1] + y * rect[3] / f64::from(*height),
+        ))
+    }
+    pub async fn check_image(&self, page: &Page, id: &str) -> Result<()> {
+        let Some((stored, geometry, ..)) = &self.image else {
+            return Err(Fault("STALE_IMAGE"));
+        };
+        if stored.as_str() != id {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        if &now != geometry {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        Ok(())
+    }
+}
+const GEOMETRY: &str = "() => [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,document.documentElement.scrollWidth,document.documentElement.scrollHeight,visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop]";
+
+pub async fn readable(page: &Page) -> Result<(String, &'static str)> {
+    let mut captured: Value = page
+        .evaluate(include_str!("pages/extract.js"), None::<&()>)
+        .await?;
+    if captured["tooLarge"] == true {
+        return Err(Fault("CONTENT_LIMIT"));
+    }
+    let html = captured["html"].take();
+    let fallback = captured["text"].take();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let options = trafilatura::Options::default()
+            .with_focus(trafilatura::ExtractionFocus::FavorPrecision)
+            .with_exclude_comments(true)
+            .with_html_date_mode(trafilatura::HtmlDateMode::Disabled);
+        trafilatura::extract(html.as_str().unwrap_or(""), &options)
+            .ok()
+            .map(|v| v.content_text)
+            .filter(|v| !v.trim().is_empty())
+    })
+    .await
+    .map_err(|_| Fault("EXTRACTION_FAILED"))?;
+    if let Some(text) = parsed {
+        Ok((text, "trafilatura-rust"))
+    } else if let Value::String(text) = fallback {
+        Ok((text, "browser-filtered-text"))
+    } else {
+        Err(Fault("EXTRACTION_FAILED"))
+    }
+}
+
+pub fn text_result(
+    text: &str,
+    limit: usize,
+    p: &Value,
+    artifacts: &mut Artifacts,
+    data: &mut Value,
+) -> Result<Value> {
+    if text.len() > FULL_TEXT_BYTES {
+        return Err(Fault("CONTENT_LIMIT"));
+    }
+    let mut chars = text.char_indices();
+    let mut end = text.len();
+    let mut count = 0usize;
+    for (index, _) in &mut chars {
+        if count == limit {
+            end = index;
+        }
+        count += 1;
+    }
+    data["text"] = json!(&text[..end]);
+    let truncated = count > limit;
+    if flag(p, "saveArtifact")? || (truncated && flag(p, "saveOnTruncation")?) {
+        data["artifact"] = artifacts.save(text.as_bytes(), "txt")?;
+    }
+    Ok(json!({"truncated":truncated,"limit":limit,"characters":count}))
+}

@@ -1,46 +1,47 @@
-# Stealthish
+# Stealthish — native browser interface
 
-A stealthy browser interface for local Agents. I built this for myself as an alternative to Cloakbrowser after it went paid as a replacement. I integrate it into Pi Agent using a separate extension. The interface is simple enough for it to be used or integrated into any Agent Harness.
+A Rust executable and async Rust client for retail Chrome. One foreground backend owns one persistent profile, uses a private stock Playwright driver, and checks uBlock Origin Lite before browsing. This branch does not install Python, uv, pip, a system Node, or a patched browser. It uses ordinary browser input; when a site requires verification, hand control to a person.
 
-A foreground browser CLI and async Python API for local AI workflows: headless by default, persistent sign-ins, careful native input, and uBlock Origin Lite. Pi uses private pipes and its existing ownership queue—not a shared browser service.
+## Use with Pi
 
-## Install and use
+Use the matching `rust-browser-interface` branch of [pi-extensions](https://github.com/errantmind/pi-extensions). For published native releases, Pi selects the host executable, verifies the manifest and binary against GitHub's asset digests, runs `ensure`, and sends requests over stdin. The adapter also recognizes the previous wheel format during rollout. Do not publish a native prerelease until installed Pi clients understand it: they discover prereleases automatically.
 
-At each backend startup, a Pi Agent extension discovers the most recently published Stealthish release, including prereleases. It verifies the manifest and wheel against GitHub's asset digests, then acquires or reuses that release's pinned uv, managed Python, dependencies, private Chrome, and uBlock Origin Lite. No version pin in Pi, separate clone, system Python, PATH edit, or setup command is required. Updates preserve profile backups and side-by-side repair. Running sessions keep their release until restart. Lookup or setup failures are reported without selecting an older release.
+For an unpublished native release, set `PI_STEALTHISH_NATIVE_MANIFEST` to the absolute path of **your own trusted local build** and `PI_STEALTHISH_DATA_DIR` to a separate absolute data directory before starting Pi. This opts in to that local build instead of GitHub. Unset both to return to normal release selection.
 
-The release manifest selects Linux x86-64 (glibc 2.31+, native browser libraries, Vulkan) or native Windows 11 x64 (build 22000+, native Chrome graphics). Windows uses `%LOCALAPPDATA%\Stealthish`. Both platforms use private retail Chrome and the official Chrome Web Store edition of uBlock Origin Lite. Linux registers it beside the private executable. Windows setup writes `initial_preferences` beside its private `chrome.exe`. In a new profile, it uses Chrome’s first-run Store installer if policy permits the extension. It reuses an existing or policy-provisioned installation. It never forces first run on an existing profile or enables a user-disabled or policy-disabled extension. The installer does not require elevation or write Windows registry or Chrome policy settings. It verifies actual filtering before browsing. macOS is not a release target.
+## Use without Pi
 
-All nine Pi tools and `/browser` controls remain. Explicit headed access permits sign-in while automation is blocked. Existing profiles are not imported automatically. See the [Pi browser guide](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md) for setup and controls.
+Download the executable for your platform. On Linux, use x86-64 with glibc **2.31 or newer** and Chrome’s system libraries. Make the executable runnable. Run `stealthish ensure`, then `stealthish run`. On Windows, the program is `stealthish.exe`. `--data-dir ABSOLUTE_PATH` selects a private data root; otherwise Linux uses `${XDG_DATA_HOME:-$HOME/.local/share}/stealthish` and Windows uses `%LOCALAPPDATA%\Stealthish`. Do not run as Administrator or root.
 
-## Standalone use
-
-To use a prepared installation without Pi, start its foreground launcher:
-
-| Host | Command |
-| --- | --- |
-| Linux | `"${XDG_DATA_HOME:-$HOME/.local/share}/stealthish/stealthish" run` |
-| Windows (PowerShell) | `& "$env:LOCALAPPDATA\Stealthish\stealthish.cmd" run` |
-
-Send one JSON line per request and read its reply before sending the next. For example:
+Send one JSON line at a time and read the reply before sending the next:
 
 ```json
-{"schemaVersion":1,"id":"1","operation":"navigate","params":{"url":"https://docs.python.org/3/library/pathlib.html"}}
+{"schemaVersion":1,"id":"1","operation":"navigate","params":{"url":"https://doc.rust-lang.org/book/"}}
 {"schemaVersion":1,"id":"2","operation":"extract","params":{"maxChars":2000}}
 {"schemaVersion":1,"id":"3","operation":"close","params":{}}
 ```
 
-For a standalone installation from a tagged checkout with uv, run `uv sync --frozen --no-editable`, then `uv run --no-sync stealthish prepare --release local-1` and `uv run --no-sync stealthish activate --release local-1`. Use a new release ID for each update. Keep the environment's base Python installed. `status` audits the selected release. `recover --accept-data-loss` restores the previous runtime and its matching profile; later sign-ins will not be active.
+Other operations: `snapshot`, `interact`, `tabs`, `screenshot`, `search`, `restart`, `session_status`. Snapshots have optional boxes and opaque references. Screenshots may be cropped; ordinary visual input consumes its image ID. Extraction reads the browser-loaded page. Text and image artifacts stay under `artifacts/`. Kagi is the default of six supported search engines. A sign-in form on an otherwise public page does not itself pause browsing. Explicit `run --headed` permits manual access and blocks automated inspection and input.
 
-## Evidence
+The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operation, &params).await`, and `close().await`. It uses the same selected native CLI and ownership lock as Pi. Use `BrowserSession::open_with_mode(&data_dir, BrowserMode::Manual)` for explicit manual access. If an operation is interrupted, close the session; do not replay uncertain input. The dev17 Python import API is not present.
 
-Packaged Linux builds were compared with controls using six local detector suites. These results cover the exercised checks; site acceptance and Windows detector behavior are separate observations.
+## Installations and updates
 
-## Reference
+`ensure` downloads the pinned stock Playwright core, private Node and official Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. On Windows only, fresh setup can use Chrome's per-executable `initial_preferences`. No registry writes or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
 
-- [Design](DESIGN.md).
-- [Published releases](https://github.com/errantmind/stealthish/releases).
-- [Pi extension](https://github.com/errantmind/pi-extensions/tree/master/extensions/internet-browser).
+`status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous closed profile, settings, and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains the post-update state separately. Keep a previous Python release and its environment if you still need rollback to dev17.
 
-Detailed documentation and experiment records remain local in ignored `docs/` and `evidence/` directories.
+## Build
 
-`src/stealthish/` ships. Detector support in `src/stealthish_lab/` and `fixtures/` does not. `distribution/` and `tools/build_release.py` define releases. Profiles, binaries, environments, backups, and raw artifacts stay outside Git. Only detector integration tests are retained; ordinary workflow checks use real sites.
+From this checkout, build the CLI with `cargo build --locked --release --bin stealthish`. The checkout’s Cargo config disables the driver dependency’s build-time download. If you depend on the Rust library from another project, set `PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1` for that build. `ensure` supplies the runtime driver. For a Linux release, use the pinned GNU build environment rather than linking to the developer’s libc. The build helper uses rootless Podman or Docker; neither is needed to install or run Stealthish. Package both targets from the same source version:
+
+```sh
+./tools/build-linux-release
+cargo build --locked --release --bin stealthish --target x86_64-pc-windows-gnu
+cargo run --locked --release --features packaging --bin package-release -- \
+  target/linux-release/x86_64-unknown-linux-gnu/release/stealthish \
+  target/x86_64-pc-windows-gnu/release/stealthish.exe dist
+```
+
+The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish.
+
+See [DESIGN.md](DESIGN.md). The complete Python source, original driver adaptations, and detector runners remain available at [v0.1.0.dev17](https://github.com/errantmind/stealthish/tree/v0.1.0.dev17). Results recorded for that driver do not describe stock Playwright.

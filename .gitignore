@@ -12,6 +12,7 @@
 /.ruff_cache/
 /dist/
 /build/
+/target/
 *.egg-info/
 
 # Private development product data. Never commit profiles, releases, or recovery copies.

@@ -1,38 +1,10 @@
-# Design
+# Native browser design
 
-Stealthish is a foreground CLI and async Python browser API for local AI workflows. Pi calls it through private pipes. Practical concealment and useful browsing are the priorities.
-
-## Boundaries
-
-- Headless by default. Explicit headed access permits manual use; automation stops until the user returns control. No automatic headed fallback, virtual display, login command, or credential subsystem.
-- One persistent profile per computer, one foreground owner, one active operation. Conflicts return `PROFILE_BUSY` or `SESSION_BUSY`. Pi owns its queue outside the product; no shared browser service or network control port.
-- Stealthish is the only backend. Existing legacy runtimes and profiles remain separate; there is no fallback or automatic credential migration.
-- Automatic verification permits one passive wait of up to 10 seconds. An interactive check suspends normal browsing but exposes its image and an encounter-scoped native-input path. The agent can complete image grids through screenshot → input → screenshot turns. Consent, denied access, and exhausted budgets require user action. Optional login forms do not block reading. A confirmed sign-in requirement pauses its document, not the hostname; inspection and navigation to public pages remain available. Credentials require user input. No challenge reload, query replay, or automatic headed fallback. Unrelated sites may continue.
-
-## Browser policy
-
-Prefer published builds; browser-source changes require a separate decision. Preserve coherent Chrome identity, real GPU use where supported, platform-specific rendering, native storage partitioning, reviewed driver changes, `careful` input, the ARIA handle bridge, and key-release repair. Do not introduce rotating identities or page getter replacements merely to satisfy detectors.
-
-Use the official Chrome Web Store edition of uBlock Origin Lite. Verify its enabled registration, permissions, settings, and effective filtering. Preserve user settings on reopen.
-
-## Installation and maintenance
-
-At backend startup, the extension discovers the most recently published Stealthish release, including prereleases, and verifies the manifest and wheel against GitHub's asset digests. The manifest pins uv, Python, dependencies, and the browser. It selects uBlock Origin Lite by its Chrome Web Store ID and update URL. Chrome manages the blocker version. Setup verifies the enabled Store registration, settings, and filtering before browsing. Repair uses a separate release directory. Activation retains exclusive ownership and matching profile recovery.
-
-Running sessions retain their release until restart. Pi does not independently select newer runtime components; the Store extension can update independently. Release discovery and setup failures stop startup without silently selecting an older release.
-
-The release manifest lists supported OS/architecture combinations. Each platform needs native acquisition, lifecycle, rendering, and detector validation.
-
-## Data and validation
-
-Use the host connection without proxies. Keep profiles, credentials, input text, tokens, and raw artifacts outside Git and normal logs. Manual access blocks automated observation and input. Viewport/crop images use CSS-pixel capture and carry one-use coordinate mappings; full-page images are observation-only. Pi receives images directly in tool results. The existing model selects actions; no solver service or extra model is required.
-
-Retain only browser-level bot-detection integration suites. Normal workflows use real sites through the actual product—not fake Kagi, search APIs, substitute browsers, unit suites, or general fault-injection fixtures. Detector runs require verified network-namespace isolation and disabled BotD monitoring. Interception alone is insufficient. Keep detector rules unchanged; missing checks are not passes, and favorable random input must not be selected.
-
-Preserve measured findings, rejected approaches, and compact evidence. Deleted raw-run limits are documented. Archives are not runtime dependencies; do not restore obsolete tests as requirements.
-
-## Repository responsibilities
-
-- `src/stealthish/`: shipped product. `src/stealthish_lab/`, `fixtures/`, and detector tools: unshipped integration support. `distribution/`: publication inputs.
-- Pi owns bootstrap before Python exists, queue ownership, transport, and tool presentation. The common search-engine ID is the contract: Pi owns names and query guidance; Stealthish owns URL construction and result parsing.
-- The [README](README.md) describes operation. Local release notes, research, and evidence are excluded from Git.
+- **Boundary:** Pi owns its tools, presentation, and inter-agent queue. The Rust executable owns Chrome, setup, Store registration, native input, observations and recovery. The Rust library client uses the same JSON-lines contract. No control server or exposed debugging port.
+- **Driver:** stock `playwright-core` and its private Node executable communicate over pipes. Browser identity is left to Chrome. There is no page-automation API for CAPTCHA completion. Explicit manual headed mode does not return snapshots or page content.
+- **Ownership:** one OS-backed lock per data root, compatible with dev17. Activation and startup share that rule. A second standalone owner gets `PROFILE_BUSY`. The only automatic retry in Pi is waiting for ownership; an uncertain page action is not replayed.
+- **State:** the persistent profile remains on the same computer. A release has its own executable, Chrome, and driver. Updates reject a browser downgrade. Activation records the prior state before moving it. Recovery keeps post-update data separate and restores the corresponding previous profile, config, and launcher.
+- **Filtering:** use the official Store ID on both targets. Respect Chrome policy; never reset a populated profile or override a user-disabled extension. A real allowed/blocked request pair must pass on every launch.
+- **Observations:** references belong to a tab, document and snapshot. Coordinates belong to one screenshot and viewport geometry. Reject stale references. Redact editable values in snapshots and filtered extraction. Raw HTML is explicit. No user-supplied page JavaScript or CDP operation.
+- **Resource bounds:** 20 live tabs; 1 MiB request frame; bounded replies and artifacts; 2 million document code units and 50,000 nodes for readable extraction. Application scratch and reference storage are sized at startup. The driver, JSON library and article parser allocate during individual operations.
+- **Releases:** build verified native assets for Linux x86-64 and Windows 11 x64. The Linux release targets the GNU ABI with a glibc 2.31 floor; no user-side libc pin or bundled loader. Packaging enforces this on the binary, not on the developer’s toolchain. The browser and driver bytes are pinned; the Store extension may update. The adapter accepts the wheel format during the transition. An old adapter cannot consume a native-only release. Upgrade the adapter before publishing one.

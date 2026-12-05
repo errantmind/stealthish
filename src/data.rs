@@ -1,0 +1,311 @@
+//! Shared limits, private storage, and protocol errors. Never include page data in errors.
+use arrayvec::ArrayString;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+// Use ordinary drive paths when possible. Chrome, PowerShell 5.1 and Node
+// must all be able to consume the same path that Rust resolved.
+#[cfg(windows)]
+pub use dunce::canonicalize;
+#[cfg(unix)]
+pub use std::fs::canonicalize;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const TARGET: &str = if cfg!(windows) {
+    "win32-x64"
+} else {
+    "linux-x64"
+};
+pub const CHROME_VERSION: &str = if cfg!(windows) {
+    crate::release::WINDOWS_CHROME
+} else {
+    crate::release::LINUX_CHROME
+};
+pub const CHROME: &str = if cfg!(windows) {
+    "browser/Chrome-bin/chrome.exe"
+} else {
+    "browser/chrome"
+};
+pub const PROGRAM: &str = if cfg!(windows) {
+    "stealthish.exe"
+} else {
+    "stealthish"
+};
+pub const NODE: &str = if cfg!(windows) {
+    "driver/node.exe"
+} else {
+    "driver/node"
+};
+pub use crate::release::STORE_ID;
+pub const STORE_URL: &str = "https://clients2.google.com/service/update2/crx";
+pub const ENGINES: &str = include_str!("../distribution/search-engines.json");
+pub const FULL_TEXT_BYTES: usize = 8_000_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fault(pub &'static str);
+pub type Result<T> = std::result::Result<T, Fault>;
+impl std::fmt::Display for Fault {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {}", self.0, self.message())
+    }
+}
+impl std::error::Error for Fault {}
+impl Fault {
+    pub fn message(self) -> &'static str {
+        match self.0 {
+            "AUTH_REQUIRED" => "This document requires sign-in. Public pages remain available.",
+            "CHALLENGE_REQUIRED" => "This page requests verification. Return control to a person.",
+            "ACCESS_DENIED" => "The site denied access. The request was not repeated.",
+            "BLOCKER_NOT_INSTALLED" => {
+                "The official Store blocker is missing. Existing profile preferences were preserved."
+            }
+            "BLOCKER_DISABLED" => {
+                "The Store blocker is disabled. User and policy decisions were preserved."
+            }
+            "BLOCKER_POLICY_SOURCE" => "Chrome did not register the official Store package.",
+            "BLOCKER_POLICY_DENIED" => {
+                "Chrome policy denies the Store package. No policy was changed."
+            }
+            "BLOCKER_PERMISSIONS" => {
+                "The Store blocker does not have the required host permissions."
+            }
+            "BLOCKER_UNAVAILABLE" => {
+                "The required blocker settings or effective filtering check failed."
+            }
+            "BLOCKER_SETUP_REQUIRED" => {
+                "The private profile has no blocker setup receipt. Restore its matching backup."
+            }
+            "BLOCKER_PROVIDER_CHANGED" => {
+                "The prior blocker is not the official Store installation. The original profile was preserved."
+            }
+            "BLOCKER_POLICY_UNAVAILABLE" => "Chrome did not return a usable extension policy.",
+            "BLOCKER_SETTINGS_UNAVAILABLE" => {
+                "Chrome could not read the Store blocker registration or settings."
+            }
+            "BLOCKER_STORE_TIMEOUT" => {
+                "Chrome did not finish installing the Store blocker before the deadline."
+            }
+            "PROFILE_DOWNGRADE_BLOCKED" => {
+                "The selected browser is older than the browser that last opened this profile."
+            }
+            "CHROME_PROFILE_BUSY" => "Close the browser before activating a release.",
+            "RECOVERY_CONFIRMATION_REQUIRED" => {
+                "Recovery restores an older profile. Specify --accept-data-loss to proceed."
+            }
+            "PROFILE_BUSY" => "Another process owns the profile.",
+            "MANUAL_ACCESS" => "The browser is under manual control.",
+            "MAINTENANCE_REQUIRED" => "Maintenance has not finished. Run ensure or recover.",
+            "INVALID_CONFIG" => "The selected configuration is invalid.",
+            "TLS_TRUST_UNAVAILABLE" => "Setup could not load the host certificate store.",
+            "DOWNLOAD_FAILED" => "A required component could not be downloaded.",
+            "CHECKSUM_FAILED" => "The component did not match the selected release digest.",
+            "INVALID_REQUEST" => "The request is not valid for this operation.",
+            "CANCELLED" => "The operation was cancelled and was not retried.",
+            "TIMEOUT" => "The operation exceeded its deadline and was not retried.",
+            "STALE_REFERENCE" => "Take a new snapshot before using this reference.",
+            "STALE_IMAGE" => "Take a new viewport screenshot before using these coordinates.",
+            _ => "The operation did not complete.",
+        }
+    }
+}
+impl From<std::io::Error> for Fault {
+    fn from(_: std::io::Error) -> Self {
+        Self("FILE_ERROR")
+    }
+}
+impl From<serde_json::Error> for Fault {
+    fn from(_: serde_json::Error) -> Self {
+        Self("INVALID_DATA")
+    }
+}
+impl From<playwright_rs::Error> for Fault {
+    fn from(error: playwright_rs::Error) -> Self {
+        match error {
+            playwright_rs::Error::Timeout(_) | playwright_rs::Error::NavigationTimeout { .. } => {
+                Self("TIMEOUT")
+            }
+            playwright_rs::Error::TargetClosed { .. } => Self("TAB_CLOSED"),
+            playwright_rs::Error::LaunchFailed(_) => Self("BROWSER_START_FAILED"),
+            _ => Self("BROWSER_ERROR"),
+        }
+    }
+}
+impl From<crate::ownership::OwnershipError> for Fault {
+    fn from(error: crate::ownership::OwnershipError) -> Self {
+        match error {
+            crate::ownership::OwnershipError::Busy => Self("PROFILE_BUSY"),
+            _ => Self("INVALID_CONFIG"),
+        }
+    }
+}
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path)?;
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return Err(Fault("INVALID_CONFIG"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if info.uid() != rustix::process::getuid().as_raw() {
+            return Err(Fault("INVALID_CONFIG"));
+        }
+        if info.mode() & 0o777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(Fault("INVALID_CONFIG"));
+        }
+    }
+    Ok(())
+}
+pub fn identifier() -> Result<ArrayString<32>> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| Fault("SYSTEM_ERROR"))?;
+    let mut hex = [0u8; 32];
+    hex::encode_to_slice(bytes, &mut hex).expect("fixed token width");
+    Ok(ArrayString::from(str::from_utf8(&hex).expect("hex digits")).expect("token fits"))
+}
+pub fn read_small(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > maximum as u64 {
+        return Err(Fault("FILE_LIMIT"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > maximum {
+        return Err(Fault("FILE_LIMIT"));
+    }
+    Ok(bytes)
+}
+pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or(Fault("INVALID_CONFIG"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|_| Fault("FILE_ERROR"))?;
+    sync_directory(parent)
+}
+pub fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
+}
+pub fn digest(path: &Path, bytes_max: u64) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > bytes_max {
+        return Err(Fault("FILE_LIMIT"));
+    }
+    let mut sha = Sha256::new();
+    let bytes = std::io::copy(&mut File::open(path)?.take(bytes_max + 1), &mut sha)?;
+    if bytes != meta.len() {
+        return Err(Fault("FILE_ERROR"));
+    }
+    Ok(hex::encode(sha.finalize()))
+}
+pub fn release_id(id: &str) -> Result<&str> {
+    if !(1..=80).contains(&id.len())
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return Err(Fault("RELEASE_INVALID"));
+    }
+    Ok(id)
+}
+pub fn default_root() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("PI_STEALTHISH_DATA_DIR") {
+        let p = PathBuf::from(path);
+        if !p.is_absolute() {
+            return Err(Fault("INVALID_CONFIG"));
+        }
+        return Ok(p);
+    }
+    #[cfg(unix)]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")));
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    Ok(base.ok_or(Fault("INVALID_CONFIG"))?.join(if cfg!(windows) {
+        "Stealthish"
+    } else {
+        "stealthish"
+    }))
+}
+pub struct Artifacts {
+    path: PathBuf,
+    base: usize,
+}
+impl Artifacts {
+    pub fn new(root: &Path) -> Result<Self> {
+        let mut path = root.join("artifacts");
+        private_dir(&path)?;
+        let base = path.as_os_str().len();
+        path.reserve(100);
+        Ok(Self { path, base })
+    }
+    pub fn save(&mut self, bytes: &[u8], suffix: &str) -> Result<Value> {
+        assert!(matches!(suffix, "html" | "txt" | "png"));
+        assert_eq!(self.path.as_os_str().len(), self.base);
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(Fault("CONTENT_LIMIT"));
+        }
+        let mut name = ArrayString::<40>::new();
+        name.push_str(&identifier()?);
+        name.push('.');
+        name.push_str(suffix);
+        self.path.push(name.as_str());
+        let outcome = (|| {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&self.path)?;
+            if file.write_all(bytes).is_err() {
+                drop(file);
+                let _ = fs::remove_file(&self.path);
+                return Err(Fault("FILE_ERROR"));
+            }
+            Ok(json!({"path":self.path,"format":suffix,"bytes":bytes.len()}))
+        })();
+        assert!(self.path.pop());
+        outcome
+    }
+}
+pub fn http_url(s: &str) -> Result<url::Url> {
+    if s.len() > 16_384 || s.bytes().any(|c| c <= 32) {
+        return Err(Fault("INVALID_REQUEST"));
+    }
+    let url = url::Url::parse(s).map_err(|_| Fault("INVALID_REQUEST"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Fault("INVALID_REQUEST"));
+    }
+    Ok(url)
+}

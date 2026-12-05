@@ -1,0 +1,28 @@
+#!/bin/sh
+# Build the Linux asset in the official Rust 1.91.0 / Debian 11 amd64 image.
+set -eu
+cd "$(dirname "$0")/.."
+case "${CONTAINER_ENGINE:-}" in
+    '') if command -v podman >/dev/null; then engine=podman; else engine=docker; fi ;;
+    *) engine=$CONTAINER_ENGINE ;;
+esac
+command -v "$engine" >/dev/null || { echo 'Use Podman or Docker on the Linux release builder.' >&2; exit 1; }
+image=docker.io/library/rust@sha256:a6999897908db46b7186ab550f4b6c2c98b2f445ea376717263ad643f1f8413e
+output="$PWD/target/linux-release/x86_64-unknown-linux-gnu/release"
+mkdir -p "$output"
+partial=$(mktemp "$output/.stealthish.XXXXXX")
+trap 'rm -f "$partial"' 0
+trap 'exit 1' HUP INT TERM
+# Only build inputs enter the container. Return the executable via stdout, so
+# neither the checkout nor the output requires host/container UID mapping.
+"$engine" run --rm --platform linux/amd64 -w /src \
+    -v "$PWD/Cargo.toml:/src/Cargo.toml:ro" -v "$PWD/Cargo.lock:/src/Cargo.lock:ro" \
+    -v "$PWD/.cargo/config.toml:/src/.cargo/config.toml:ro" \
+    -v "$PWD/src:/src/src:ro" -v "$PWD/distribution:/src/distribution:ro" \
+    -e CARGO_TARGET_DIR=/out "$image" sh -ec '
+        cargo build --locked --release --target x86_64-unknown-linux-gnu --bin stealthish >&2
+        exec cat /out/x86_64-unknown-linux-gnu/release/stealthish
+    ' > "$partial"
+chmod 755 "$partial"
+mv -f "$partial" "$output/stealthish"
+printf '%s\n' "$output/stealthish"

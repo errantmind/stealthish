@@ -1,0 +1,3 @@
+# Runtime setup supplies the pinned stock Node driver. Builds must not download browsers.
+[env]
+PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1"
