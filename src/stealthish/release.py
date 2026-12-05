@@ -11,7 +11,7 @@ from .errors import StartupError
 
 from .host import ENV_PYTHON, NODE, RENDERING, WINDOWS, target_key, windows_distribution
 
-VERSION = "0.1.0.dev16"
+VERSION = "0.1.0.dev17"
 DRIVER_VERSION = "1.64.4"
 DEPENDENCIES = {
     "patchright": DRIVER_VERSION, "greenlet": "3.5.6", "pyee": "14.0.0", "typing-extensions": "4.16.0",
