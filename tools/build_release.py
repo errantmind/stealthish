@@ -68,9 +68,8 @@ def build(wheel, output):
     shutil.copy2(wheel, output / wheel.name)
     manifest = output / "stealthish-release.json"
     manifest.write_text(json.dumps(record, indent=2) + "\n")
-    pin = {"schemaVersion": 1, "manifest": {"url": base + manifest.name, "sha256": sha(manifest)}}
-    (output / "stealthish-pin.json").write_text(json.dumps(pin, indent=2) + "\n")
-    print(json.dumps({"output": str(output), "version": VERSION, "manifest": pin["manifest"],
+    print(json.dumps({"output": str(output), "version": VERSION,
+                      "manifest": {"url": base + manifest.name, "sha256": sha(manifest)},
                       "publish": [manifest.name, wheel.name], "uploaded": False}, indent=2))
 
 

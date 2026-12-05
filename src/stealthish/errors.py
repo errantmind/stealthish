@@ -17,7 +17,6 @@ MESSAGES = {
     "UNSUPPORTED_PLATFORM": "This release is not validated for this platform.",
     "INCOMPATIBLE_DRIVER": "The driver does not match the reviewed adaptation.",
     "BLOCKER_SETUP_REQUIRED": "Explicit blocker setup is required before browsing.",
-    "BLOCKER_INSTALL_FAILED": "Chrome could not load the bundled uBlock Origin Lite package.",
     'BLOCKER_NOT_INSTALLED': 'The official Store blocker is missing from this profile. Existing browser preferences were not reset.',
     'BLOCKER_MIGRATION_FAILED': 'Could not transfer and verify the previous blocker settings.',
     "BLOCKER_POLICY_DENIED": "Chrome policy blocks uBlock Origin Lite. No alternate installation was attempted.",

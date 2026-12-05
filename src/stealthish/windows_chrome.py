@@ -24,8 +24,11 @@ def verify_google_signature(path, *, chrome_version=''):
                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '(?:^|,\\s*)O=Google LLC(?:,|$)') { exit 1 }; "
                "if ($env:ST_CHROME_VERSION) { $v=(Get-Item -LiteralPath $env:ST_CHECK_FILE).VersionInfo; "
                "if ($v.ProductName -ne 'Google Chrome' -or $v.ProductVersion -ne $env:ST_CHROME_VERSION) { exit 1 } }")
+    # Windows PowerShell 5.1 must discover its own Security module, even under pwsh.
+    env = {key: value for key, value in os.environ.items() if key.casefold() != 'psmodulepath'}
+    env.update(ST_CHECK_FILE=str(path), ST_CHROME_VERSION=chrome_version)
     result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', command],
-                            env={**os.environ, 'ST_CHECK_FILE': str(path), 'ST_CHROME_VERSION': chrome_version},
+                            env=env,
                             timeout=45, check=False,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode:

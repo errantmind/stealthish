@@ -1,4 +1,4 @@
-"""Browser-only search using the existing Pi engine registry. No fallback engine."""
+"""Browser-only search. Stealthish owns engine URLs and result parsers."""
 import base64
 import json
 from pathlib import Path

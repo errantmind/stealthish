@@ -1,6 +1,6 @@
 # Design
 
-Stealthish is a foreground CLI and async Python browser API for local AI workflows. Pi calls it through private pipes. Practical concealment and useful browsing are the priorities. References under `docs/` are local records, excluded from Git.
+Stealthish is a foreground CLI and async Python browser API for local AI workflows. Pi calls it through private pipes. Practical concealment and useful browsing are the priorities.
 
 ## Boundaries
 
@@ -13,13 +13,13 @@ Stealthish is a foreground CLI and async Python browser API for local AI workflo
 
 Prefer published builds; browser-source changes require a separate decision. Preserve coherent Chrome identity, real GPU use where supported, platform-specific rendering, native storage partitioning, reviewed driver changes, `careful` input, the ARIA handle bridge, and key-release repair. Do not introduce rotating identities or page getter replacements merely to satisfy detectors.
 
-Use uBlock Origin or uBlock Origin Lite; the current release uses Lite. Load verified files from a stable path; check settings and effective filtering without silent resets or disabling protection. Exact settings, rejected approaches, and limits belong in `docs/concealment.md`.
+Use the official Chrome Web Store edition of uBlock Origin Lite. Verify its enabled registration, permissions, settings, and effective filtering. Preserve user settings on reopen.
 
 ## Installation and maintenance
 
 At backend startup, the extension discovers the most recently published Stealthish release, including prereleases, and verifies the manifest and wheel against GitHub's asset digests. The manifest pins uv, Python, dependencies, and the browser. It selects uBlock Origin Lite by its Chrome Web Store ID and update URL. Chrome manages the blocker version. Setup verifies the enabled Store registration, settings, and filtering before browsing. Repair uses a separate release directory. Activation retains exclusive ownership and matching profile recovery.
 
-Running sessions retain their release until restart. Components have no independent latest-version lookup; there is no background updater or checkout fallback. Release discovery and setup failures stop startup without silently selecting an older release. See `docs/automatic-setup-plan.md`, `docs/publishing.md`, and `docs/manual-updates.md`.
+Running sessions retain their release until restart. Pi does not independently select newer runtime components; the Store extension can update independently. Release discovery and setup failures stop startup without silently selecting an older release.
 
 The release manifest lists supported OS/architecture combinations. Each platform needs native acquisition, lifecycle, rendering, and detector validation.
 
@@ -29,11 +29,10 @@ Use the host connection without proxies. Keep profiles, credentials, input text,
 
 Retain only browser-level bot-detection integration suites. Normal workflows use real sites through the actual product—not fake Kagi, search APIs, substitute browsers, unit suites, or general fault-injection fixtures. Detector runs require verified network-namespace isolation and disabled BotD monitoring. Interception alone is insufficient. Keep detector rules unchanged; missing checks are not passes, and favorable random input must not be selected.
 
-Preserve measured findings, rejected approaches, and compact evidence. Deleted raw-run limits are documented. Archives are not runtime dependencies; do not restore obsolete tests as requirements. See `docs/detector-checks.md`.
+Preserve measured findings, rejected approaches, and compact evidence. Deleted raw-run limits are documented. Archives are not runtime dependencies; do not restore obsolete tests as requirements.
 
 ## Repository responsibilities
 
 - `src/stealthish/`: shipped product. `src/stealthish_lab/`, `fixtures/`, and detector tools: unshipped integration support. `distribution/`: publication inputs.
-- `docs/HANDOFF.md` records current state; `docs/roadmap.md` records remaining work. This document contains stable design decisions.
-
-Local references: `docs/runtime-architecture.md` for modules, `docs/product-spec.md` for contracts, and `docs/pi-browser.md` / `docs/operating.md` for operation.
+- Pi owns bootstrap before Python exists, queue ownership, transport, and tool presentation. The common search-engine ID is the contract: Pi owns names and query guidance; Stealthish owns URL construction and result parsing.
+- The [README](README.md) describes operation. Local release notes, research, and evidence are excluded from Git.

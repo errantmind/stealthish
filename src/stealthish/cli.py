@@ -9,7 +9,7 @@ import signal
 import sys
 
 from .config import SessionConfig, default_paths
-from .errors import StealthishError
+from .errors import MESSAGES, StealthishError
 from .host import ENV_PYTHON, WINDOWS
 from .ownership import ProfileLock
 from .protocol import CAPABILITIES, MAX_LINE, Request, Result
@@ -188,7 +188,9 @@ def main(argv=None):
     except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
     except StealthishError as error:
-        print(f"{error.code}: {error}", file=sys.stderr)
+        # Pi can display the terminal blocker diagnostic. Keep it free of driver output.
+        message = MESSAGES.get(error.code, 'Blocker setup failed.') if error.code.startswith('BLOCKER_') else str(error)
+        print(f"{error.code}: {message}", file=sys.stderr)
         return 2
     except Exception:
         print("STARTUP_ERROR: Startup failed. Details and inputs are omitted.", file=sys.stderr)

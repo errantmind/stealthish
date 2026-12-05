@@ -12,9 +12,28 @@ The release manifest selects Linux x86-64 (glibc 2.31+, native browser libraries
 
 All nine Pi tools and `/browser` controls remain. Explicit headed access permits sign-in while automation is blocked. Existing profiles are not imported automatically. See the [Pi browser guide](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md) for setup and controls.
 
-## Evidence and limits
+## Standalone use
 
-Passes bot checks undetected.
+To use a prepared installation without Pi, start its foreground launcher:
+
+| Host | Command |
+| --- | --- |
+| Linux | `"${XDG_DATA_HOME:-$HOME/.local/share}/stealthish/stealthish" run` |
+| Windows (PowerShell) | `& "$env:LOCALAPPDATA\Stealthish\stealthish.cmd" run` |
+
+Send one JSON line per request and read its reply before sending the next. For example:
+
+```json
+{"schemaVersion":1,"id":"1","operation":"navigate","params":{"url":"https://docs.python.org/3/library/pathlib.html"}}
+{"schemaVersion":1,"id":"2","operation":"extract","params":{"maxChars":2000}}
+{"schemaVersion":1,"id":"3","operation":"close","params":{}}
+```
+
+For a standalone installation from a tagged checkout with uv, run `uv sync --frozen --no-editable`, then `uv run --no-sync stealthish prepare --release local-1` and `uv run --no-sync stealthish activate --release local-1`. Use a new release ID for each update. Keep the environment's base Python installed. `status` audits the selected release. `recover --accept-data-loss` restores the previous runtime and its matching profile; later sign-ins will not be active.
+
+## Evidence
+
+Packaged Linux builds were compared with controls using six local detector suites. These results cover the exercised checks; site acceptance and Windows detector behavior are separate observations.
 
 ## Reference
 

@@ -39,8 +39,7 @@ def main():
                    'Brotector PDF path is inconclusive; crash/Selenium probes are not run.',
                    'Worker first-read/restart risk is not resolved by these tests.',
                    'Controls use the same blocker and GPU with stock Patchright and ordinary input, not the supported product.',
-                   'Detector result reads and documented Rebrowser probes use test-only driver access.',
-                   'Full Step 5 interfaces and maintenance remain unfinished.']}
+                   'Detector result reads and documented Rebrowser probes use test-only driver access.']}
     for row in rows:
         run = Path(row['run']).resolve()
         assert run.is_relative_to(ROOT / '.runtime')
