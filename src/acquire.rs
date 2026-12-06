@@ -1,7 +1,7 @@
 //! Installation inputs are pinned in the executable. Never run browser installers.
 use crate::{
     data::*,
-    release::{DRIVER_VERSION, NODE_VERSION},
+    release::{DRIVER_VERSION, NODE_VERSION, sha256_hex},
 };
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ const DRIVER_SHA: &str = "90c8b6b19da0a1b1e9a004cd6ff3e49e82668a0856e01efcc0e2d9
 
 fn download(cache: &Path, name: &str, url: &str, expected: &str) -> Result<PathBuf> {
     let target = cache.join(name);
-    if target.try_exists()? && digest(&target, DOWNLOAD_MAX)? == expected {
+    if target.try_exists()? && digest(&target, DOWNLOAD_MAX)?.as_str() == expected {
         return Ok(target);
     }
     // Use the host trust store, including the enterprise laptop's trusted roots.
@@ -68,7 +68,7 @@ fn download(cache: &Path, name: &str, url: &str, expected: &str) -> Result<PathB
         temp.write_all(&buffer[..n])?;
         sha.update(&buffer[..n]);
     }
-    if hex::encode(sha.finalize()) != expected {
+    if sha256_hex(&sha.finalize()).as_str() != expected {
         return Err(Fault("CHECKSUM_FAILED"));
     }
     temp.as_file().sync_all()?;
@@ -333,7 +333,7 @@ fn windows_components(cache: &Path, release: &Path) -> Result<()> {
         &mut source.take(spec.payload.size),
         &mut File::create_new(&packed)?,
     )? != spec.payload.size
-        || digest(&packed, DOWNLOAD_MAX)? != spec.payload.sha256
+        || digest(&packed, DOWNLOAD_MAX)?.as_str() != spec.payload.sha256
     {
         return Err(Fault("CHECKSUM_FAILED"));
     }

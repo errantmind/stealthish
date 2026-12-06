@@ -504,6 +504,8 @@ impl Session {
         let navigation = op == "navigate"
             || op == "search"
             || (op == "tabs" && action == "new" && p.get("url").is_some());
+        // For a list, data.tab and its row in data.tabs must describe the same observation.
+        let mut listed_tab = None;
         if navigation {
             let default_engine = &self.config.search_engine;
             let mut engine = None;
@@ -697,11 +699,14 @@ impl Session {
                 "list" => {
                     let rows = &mut out["data"]["tabs"];
                     *rows = json!([]);
-                    for (i, t) in self.tabs.iter().enumerate() {
-                        if t.page.is_some() {
-                            rows.as_array_mut()
-                                .expect("tab list")
-                                .push(self.metadata(i).await?);
+                    let rows = rows.as_array_mut().expect("tab list");
+                    for (i, tab) in self.tabs.iter().enumerate() {
+                        if tab.page.is_some() {
+                            let row = self.metadata(i).await?;
+                            if i == index {
+                                listed_tab = Some(row.clone());
+                            }
+                            rows.push(row);
                         }
                     }
                 }
@@ -860,7 +865,10 @@ impl Session {
         {
             out["data"]["authentication"] = json!({"state": "form-present", "required": false});
         }
-        out["data"]["tab"] = self.metadata(index).await?;
+        out["data"]["tab"] = match listed_tab {
+            Some(row) => row,
+            None => self.metadata(index).await?,
+        };
         if navigation {
             out["data"]["url"] = json!(out["data"]["tab"]["url"]);
         }

@@ -2,6 +2,7 @@
 use arrayvec::ArrayString;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -176,9 +177,9 @@ pub fn private_dir(path: &Path) -> Result<()> {
 pub fn identifier() -> Result<ArrayString<32>> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| Fault("SYSTEM_ERROR"))?;
-    let mut hex = [0u8; 32];
-    hex::encode_to_slice(bytes, &mut hex).expect("fixed token width");
-    Ok(ArrayString::from(str::from_utf8(&hex).expect("hex digits")).expect("token fits"))
+    let mut id = ArrayString::new();
+    write!(id, "{:032x}", u128::from_be_bytes(bytes)).expect("128-bit ID fits 32 hex digits");
+    Ok(id)
 }
 pub fn read_small(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
@@ -209,7 +210,7 @@ pub fn sync_directory(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
-pub fn digest(path: &Path, bytes_max: u64) -> Result<String> {
+pub fn digest(path: &Path, bytes_max: u64) -> Result<ArrayString<64>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() > bytes_max {
         return Err(Fault("FILE_LIMIT"));
@@ -219,7 +220,7 @@ pub fn digest(path: &Path, bytes_max: u64) -> Result<String> {
     if bytes != meta.len() {
         return Err(Fault("FILE_ERROR"));
     }
-    Ok(hex::encode(sha.finalize()))
+    Ok(crate::release::sha256_hex(&sha.finalize()))
 }
 pub fn release_id(id: &str) -> Result<&str> {
     if !(1..=80).contains(&id.len())

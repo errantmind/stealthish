@@ -30,6 +30,8 @@ The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operatio
 
 `status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous closed profile, settings, and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains the post-update state separately. Keep a previous Python release and its environment if you still need rollback to dev17.
 
+`prepare`, `activate`, `recover`, and the running browser share one exclusive lock per data directory. `status` can read the selected installation while another release is being staged. Wait for activation or recovery to finish if you need a consistent status report; those commands replace the files it reads.
+
 ## Build
 
 From this checkout, build the CLI with `cargo build --locked --release --bin stealthish`. The checkout’s Cargo config disables the driver dependency’s build-time download. If you depend on the Rust library from another project, set `PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1` for that build. `ensure` supplies the runtime driver. For a Linux release, use the pinned GNU build environment rather than linking to the developer’s libc. The build helper uses rootless Podman or Docker; neither is needed to install or run Stealthish. Package both targets from the same source version:

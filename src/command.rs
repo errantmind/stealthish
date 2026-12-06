@@ -1,10 +1,20 @@
 use crate::{config::Config, data::*, install, ownership::ProfileLock};
+use arrayvec::ArrayString;
 use serde_json::{Value, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
+
+// Only running Chrome or checking it during activation needs an event loop.
+fn browser_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()?)
+}
 
 fn start() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -82,11 +92,11 @@ fn start() -> Result<()> {
         private_dir(&root)?;
     }
     let root = canonicalize(root)?;
-    let identity = || -> Result<String> {
+    let identity = || -> Result<ArrayString<64>> {
         match (manifest.as_ref(), pin) {
             (None, None) => digest(&env::current_exe()?, 128 * 1024 * 1024),
             (Some(file), Some(sum)) => {
-                if sum.len() != 64 || digest(file, 1024 * 1024)? != sum {
+                if sum.len() != 64 || digest(file, 1024 * 1024)?.as_str() != sum {
                     return Err(Fault("RELEASE_INVALID"));
                 }
                 let record: Value = serde_json::from_slice(&read_small(file, 1024 * 1024)?)?;
@@ -108,7 +118,7 @@ fn start() -> Result<()> {
                 {
                     return Err(Fault("RELEASE_INVALID"));
                 }
-                Ok(hash.into())
+                Ok(ArrayString::from(hash).expect("validated 64-digit checksum"))
             }
             _ => Err(Fault("RELEASE_INVALID")),
         }
@@ -183,12 +193,7 @@ fn start() -> Result<()> {
         }
         name = Some(driver_release);
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(4)
-        .enable_all()
-        .build()?;
-    let state = || -> Result<Value> {
+    if command == "status" {
         let config = Config::load(&root)?;
         let manifest: Value = serde_json::from_slice(&read_small(
             &root
@@ -199,12 +204,10 @@ fn start() -> Result<()> {
         )?)?;
         let blocker: Value =
             serde_json::from_slice(&read_small(&root.join("state/blocker.json"), 8192)?)?;
-        Ok(
-            json!({"code":"OK","appVersion":manifest["appVersion"],"browserVersion":manifest["browserVersion"],"release":config.release,"blockerProvider":blocker["provider"],"blockerVersion":blocker["version"],"maintenancePending":root.join(install::MARKER).is_file()}),
-        )
-    };
-    if command == "status" {
-        println!("{}", state()?);
+        println!(
+            "{}",
+            json!({"code":"OK","appVersion":manifest["appVersion"],"browserVersion":manifest["browserVersion"],"release":config.release,"blockerProvider":blocker["provider"],"blockerVersion":blocker["version"],"maintenancePending":root.join(install::MARKER).is_file()})
+        );
         return Ok(());
     }
     let lock = ProfileLock::acquire(&root)?;
@@ -232,7 +235,12 @@ fn start() -> Result<()> {
         if let Some(mode) = mode {
             config.tab_policy = mode.into();
         }
-        return runtime.block_on(crate::transport::run(&root, config, parent_pipe, &lock));
+        return browser_runtime()?.block_on(crate::transport::run(
+            &root,
+            config,
+            parent_pipe,
+            &lock,
+        ));
     }
     let source = checked_source.expect("setup command has an identity");
     if command == "ensure" && root.join("config.toml").try_exists()? {
@@ -249,7 +257,8 @@ fn start() -> Result<()> {
         install::prepare(&root, &name, &source, &lock)?;
     }
     if command != "prepare"
-        && let Err(fault) = runtime.block_on(install::activate(&root, &name, &source, &lock))
+        && let Err(fault) = browser_runtime()
+            .and_then(|runtime| runtime.block_on(install::activate(&root, &name, &source, &lock)))
     {
         // Only discard the candidate this ensure command just prepared,
         // and only after the prior state has been safely restored.

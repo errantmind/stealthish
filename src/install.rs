@@ -138,7 +138,7 @@ pub fn prepare(root: &Path, name: &str, source: &str, _: &ProfileLock) -> Result
     acquire::components(&root.join("downloads"), staging.path())?;
     let runtime = staging.path().join(PROGRAM);
     fs::copy(std::env::current_exe()?, &runtime)?;
-    if digest(&runtime, 128 * 1024 * 1024)? != source {
+    if digest(&runtime, 128 * 1024 * 1024)?.as_str() != source {
         return Err(Fault("CHECKSUM_FAILED"));
     }
     let manifest = json!({"nativeFormat":1,"platform":TARGET,"release":name,"appVersion":VERSION,"protocolVersion":1,"source":source,"browserVersion":CHROME_VERSION,"driverVersion":crate::release::DRIVER_VERSION});

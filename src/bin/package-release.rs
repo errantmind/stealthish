@@ -9,7 +9,7 @@ use std::{
 };
 use stealthish::release::{
     DRIVER_VERSION, LINUX_CHROME, LINUX_MINIMUM_GLIBC, NODE_VERSION, STORE_ID, WINDOWS_CHROME,
-    WINDOWS_RETAIL,
+    WINDOWS_RETAIL, sha256_hex,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -163,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let filename = format!("stealthish-{version}-{target}{ext}");
-        let sha = hex::encode(Sha256::digest(&bytes));
+        let sha = sha256_hex(&Sha256::digest(&bytes));
         let out = stage.path().join(&filename);
         let mut f = fs::File::create_new(&out)?;
         f.write_all(&bytes)?;
@@ -173,7 +173,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(out, fs::Permissions::from_mode(0o755))?;
         }
-        let mut item = json!({"app":{"filename":filename,"sha256":sha},"browserVersion":chrome});
+        let mut item =
+            json!({"app":{"filename":filename,"sha256":sha.as_str()},"browserVersion":chrome});
         if index == 0 {
             let [major, minor] = LINUX_MINIMUM_GLIBC;
             item["minimumGlibc"] = Value::from(format!("{major}.{minor}"));

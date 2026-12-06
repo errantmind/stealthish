@@ -1,4 +1,15 @@
-//! Component pins shared by the runtime and the release packer.
+//! Component pins and checksums shared by the runtime and the release packer.
+use arrayvec::ArrayString;
+use sha2::{Sha256, digest::Output};
+use std::fmt::Write;
+
+/// Render the release checksum without allocating or dropping leading zeros.
+pub fn sha256_hex(digest: &Output<Sha256>) -> ArrayString<64> {
+    let mut text = ArrayString::new();
+    write!(text, "{digest:x}").expect("SHA-256 fits 64 hex digits");
+    text
+}
+
 pub const DRIVER_VERSION: &str = "1.64.0";
 pub const NODE_VERSION: &str = "24.21.0";
 /// Minimum supported GNU libc ABI (major, minor), not the build host's version.
