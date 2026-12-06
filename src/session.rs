@@ -10,14 +10,12 @@ use arrayvec::{ArrayString, ArrayVec};
 use playwright_rs::{GotoOptions, Page, WaitUntil, server::channel_owner::ChannelOwner};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Deserialize)]
@@ -102,7 +100,13 @@ pub fn failed(id: &str, fault: Fault, effect: &str) -> Value {
     let mut r = reply(id);
     let pause = matches!(
         fault.0,
-        "CHALLENGE_REQUIRED" | "ACCESS_DENIED" | "AUTH_REQUIRED" | "MANUAL_ACCESS"
+        "VERIFICATION_PENDING"
+            | "CHALLENGE_REQUIRED"
+            | "ACCESS_DENIED"
+            | "RATE_LIMITED"
+            | "AUTH_REQUIRED"
+            | "CONSENT_REQUIRED"
+            | "MANUAL_ACCESS"
     );
     r["status"] = json!(if pause {
         "paused"
@@ -114,8 +118,13 @@ pub fn failed(id: &str, fault: Fault, effect: &str) -> Value {
     r["code"] = json!(fault.0);
     r["effect"] = json!(effect);
     r["data"] = json!({"message":fault.message()});
-    if fault.0 == "AUTH_REQUIRED" {
-        r["data"]["pauseScope"] = json!("document");
+    if pause && fault.0 != "MANUAL_ACCESS" {
+        r["data"]["pauseScope"] =
+            json!(if matches!(fault.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") {
+                "document"
+            } else {
+                "site"
+            });
     }
     r
 }
@@ -126,8 +135,9 @@ struct Tab {
     seen: u64,
     observations: Observations,
     login_form: bool,
-    document_auth: bool,
-    network: Arc<AtomicU64>,
+    document_pause: Option<Fault>,
+    // No raw headers or full URL: keep only the response facts needed to scope a pause.
+    network: Arc<Mutex<(u32, DocumentResponse)>>,
 }
 impl Default for Tab {
     fn default() -> Self {
@@ -137,11 +147,28 @@ impl Default for Tab {
             seen: 0,
             observations: Observations::default(),
             login_form: false,
-            document_auth: false,
-            network: Arc::new(AtomicU64::new(0)),
+            document_pause: None,
+            network: Arc::new(Mutex::new((0, DocumentResponse::default()))),
         }
     }
 }
+#[derive(Clone, Copy, Default)]
+struct DocumentResponse {
+    revision: u64,
+    address: [u8; 32],
+    request_start: [u8; 32],
+    restricted_host: ArrayString<253>,
+    status: u16,
+    restriction: Option<Fault>,
+    retry_not_before: Option<Duration>,
+}
+
+struct SitePause {
+    tab_id: ArrayString<24>,
+    fault: Fault,
+    response: DocumentResponse,
+}
+
 pub struct Session {
     pub browser: Browser,
     tabs: Vec<Tab>,
@@ -154,7 +181,8 @@ pub struct Session {
     config: Config,
     artifacts: Artifacts,
     scratch: String,
-    paused: ArrayVec<(ArrayString<253>, Fault), 64>,
+    paused: ArrayVec<SitePause, 64>,
+    failure_response: Option<DocumentResponse>,
     pub effect: &'static str,
 }
 
@@ -163,27 +191,106 @@ fn domain(url: &url::Url) -> &str {
         .map(|v| psl::domain_str(v).unwrap_or(v))
         .unwrap_or("")
 }
-fn http_flags(
-    status: u16,
-    headers: impl Iterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
-) -> u32 {
-    let mut signal = match status {
-        401 => 1,
-        403 | 429 => 3,
-        _ => 0,
-    };
-    for (name, value) in headers {
-        let key = name.as_ref();
-        let value = value.as_ref();
-        if (key.eq_ignore_ascii_case("x-amzn-waf-action")
-            && matches!(value, "challenge" | "captcha"))
-            || (key.eq_ignore_ascii_case("cf-mitigated") && value.eq_ignore_ascii_case("challenge"))
-        {
-            signal = 2;
-            break;
+fn document_address(url: &str) -> [u8; 32] {
+    // A fragment does not identify a different HTTP resource. Do not store queries or credentials.
+    Sha256::digest(
+        url.split_once('#')
+            .map_or(url, |(address, _)| address)
+            .as_bytes(),
+    )
+    .into()
+}
+impl Tab {
+    fn response_for(&self, url: &str) -> DocumentResponse {
+        let response = self.network.lock().expect("tab network state").1;
+        if response.status != 0 && response.address == document_address(url) {
+            response
+        } else {
+            DocumentResponse::default()
         }
     }
-    u32::from(status) | (signal << 16)
+}
+impl DocumentResponse {
+    fn record(&mut self, mut received: Self) {
+        received.revision = self.revision.saturating_add(1);
+        *self = received;
+    }
+    fn received(
+        url: &str,
+        status: u16,
+        headers: impl Iterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+    ) -> Self {
+        let mut restriction = match status {
+            401 => Some(Fault("AUTH_REQUIRED")),
+            403 => Some(Fault("ACCESS_DENIED")),
+            429 => Some(Fault("RATE_LIMITED")),
+            _ => None,
+        };
+        let mut retry_not_before = None;
+        for (name, value) in headers {
+            let key = name.as_ref();
+            let value = value.as_ref().trim();
+            if status == 429 {
+                if key.eq_ignore_ascii_case("retry-after")
+                    && !value.is_empty()
+                    && value.len() <= 128
+                {
+                    let deadline = if value.bytes().all(|b| b.is_ascii_digit()) {
+                        let delay_s = value.parse::<u64>().unwrap_or(u64::MAX);
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default();
+                        Some(now.saturating_add(Duration::from_secs(delay_s)))
+                    } else {
+                        chrono::DateTime::parse_from_rfc2822(value)
+                            .ok()
+                            .map(|date| Duration::from_secs(date.timestamp().max(0) as u64))
+                    };
+                    retry_not_before = retry_not_before.max(deadline);
+                }
+            } else if key.eq_ignore_ascii_case("x-amzn-waf-action")
+                && value.eq_ignore_ascii_case("captcha")
+            {
+                restriction = Some(Fault("CHALLENGE_REQUIRED"));
+            } else if (key.eq_ignore_ascii_case("x-amzn-waf-action")
+                || key.eq_ignore_ascii_case("cf-mitigated"))
+                && value.eq_ignore_ascii_case("challenge")
+                && !restriction.is_some_and(|f| f.0 == "CHALLENGE_REQUIRED")
+            {
+                restriction = Some(Fault("VERIFICATION_PENDING"));
+            }
+        }
+        let restricted_host = if restriction.is_some() {
+            http_url(url)
+                .ok()
+                .and_then(|address| ArrayString::from(address.host_str()?).ok())
+                .unwrap_or_default()
+        } else {
+            ArrayString::new()
+        };
+        let address = document_address(url);
+        Self {
+            revision: 0,
+            address,
+            request_start: address,
+            restricted_host,
+            status,
+            restriction,
+            retry_not_before,
+        }
+    }
+    fn retry_after_s(self) -> Option<u64> {
+        self.retry_not_before.map(|until| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let remaining = until.saturating_sub(now);
+            // Round the remaining interval, not both timestamps. A fresh 90 s delay reports 90 s.
+            remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+        })
+    }
 }
 impl Session {
     pub async fn restart(&mut self, root: &Path) -> Result<()> {
@@ -192,15 +299,29 @@ impl Session {
         Ok(())
     }
     pub fn failure_context(&self, result: &mut Value) {
-        if result["status"] == "paused"
-            && self.config.headless
-            && let Some(index) = self.inspected
+        if !self.config.headless
+            || (result["status"] != "paused" && result["code"] != "HTTP_DOCUMENT_REJECTED")
         {
+            return;
+        }
+        if let Some(index) = self.inspected {
             let tab = &self.tabs[index];
             result["data"]["tabId"] = json!(tab.id.as_str());
-            let status = tab.network.load(Ordering::Acquire) & 0xffff;
-            if status != 0 {
-                result["data"]["httpStatus"] = json!(status);
+            if tab.document_pause.is_some() || self.paused.iter().any(|p| p.tab_id == tab.id) {
+                result["data"]["manualPauseRecheck"] = json!(true);
+            }
+        }
+        if let Some(response) = self.failure_response {
+            if response.status != 0 {
+                result["data"]["httpStatus"] = json!(response.status);
+            }
+            if let Some(seconds) = response.retry_after_s() {
+                result["data"]["retryAfterSeconds"] = json!(seconds);
+                if seconds > 0 {
+                    let mut message = ArrayString::<192>::new();
+                    write!(message, "The site rate-limited this request (HTTP 429). Retry-After: {seconds} seconds remaining. No request was repeated.").expect("bounded rate limit message");
+                    result["data"]["message"] = json!(message.as_str());
+                }
             }
         }
     }
@@ -230,6 +351,7 @@ impl Session {
             artifacts: Artifacts::new(root)?,
             scratch: String::with_capacity(FULL_TEXT_BYTES),
             paused: ArrayVec::new(),
+            failure_response: None,
             effect: "none",
         };
         if s.config.headless {
@@ -291,7 +413,7 @@ impl Session {
                 continue;
             };
             self.tick = self.tick.checked_add(1).ok_or(Fault("SESSION_LIMIT"))?;
-            let generation = u64::from(self.tick) << 32;
+            let generation = self.tick;
             let tab = &mut self.tabs[index];
             tab.observations.invalidate();
             tab.id.clear();
@@ -299,8 +421,22 @@ impl Session {
                 .expect("tab id fits");
             tab.seen = u64::from(self.tick);
             tab.login_form = false;
-            tab.document_auth = false;
-            tab.network.store(generation, Ordering::Release);
+            tab.document_pause = None;
+            *tab.network.lock().expect("tab network state") =
+                (generation, DocumentResponse::default());
+            // A late callback from a closed page must not invalidate a reused tab slot.
+            let revisions = Arc::clone(&tab.observations.frame_revision);
+            *revisions.lock().expect("frame revision") = u64::from(generation) << 32;
+            let frame_changed = move |_: playwright_rs::protocol::Frame| {
+                let mut revision = revisions.lock().expect("frame revision");
+                if *revision >> 32 == u64::from(generation) && (*revision as u32) < u32::MAX {
+                    *revision += 1;
+                }
+                std::future::ready(Ok(()))
+            };
+            page.on_framenavigated(frame_changed.clone()).await?;
+            page.on_frameattached(frame_changed.clone()).await?;
+            page.on_framedetached(frame_changed).await?;
             let state = tab.network.clone();
             page.on_response(move |response| {
                 let state = state.clone();
@@ -316,15 +452,23 @@ impl Session {
                             .into_iter()
                             .flatten()
                             .filter_map(|r| Some((r["name"].as_str()?, r["value"].as_str()?)));
-                        let flags = http_flags(response.status(), headers);
-                        let old = state.load(Ordering::Acquire);
-                        if old >> 32 == generation >> 32 {
-                            let _ = state.compare_exchange(
-                                old,
-                                generation | u64::from(flags),
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
+                        let mut response =
+                            DocumentResponse::received(response.url(), response.status(), headers);
+                        if response.status >= 400 {
+                            // Attribute a rejected redirect to the initiating request, without retaining its URL.
+                            let mut prior = req.redirected_from();
+                            for _ in 0..20 {
+                                let Some(request) = prior.take() else { break };
+                                prior = request.redirected_from();
+                                if prior.is_none() {
+                                    response.request_start = document_address(request.url());
+                                    break;
+                                }
+                            }
+                        }
+                        let mut slot = state.lock().expect("tab network state");
+                        if slot.0 == generation {
+                            slot.1.record(response);
                         }
                     }
                     Ok(())
@@ -366,55 +510,197 @@ impl Session {
         self.tabs[i].seen = u64::from(self.tick);
         Ok(())
     }
-    fn site_pause(&self, url: &url::Url) -> Option<Fault> {
+    fn site_pause(&self, url: &url::Url) -> Option<usize> {
         let host = url.host_str()?;
         self.paused
             .iter()
-            .find(|(h, _)| h.as_str() == host)
-            .map(|(_, f)| *f)
+            .position(|pause| pause.response.restricted_host.as_str() == host)
     }
-    async fn inspect(&mut self, i: usize) -> Result<()> {
-        self.inspected = Some(i);
-        self.tabs[i].login_form = false;
-        self.tabs[i].document_auth = false;
-        let page = self.page(i)?;
-        let url = page.url();
-        if url == "about:blank" {
-            return Ok(());
-        }
-        let url = http_url(&url).map_err(|_| Fault("PROTECTED_PAGE"))?;
-        if let Some(fault) = self.site_pause(&url) {
-            return Err(fault);
-        }
-        let state: Value = page
-            .evaluate(include_str!("pages/state.js"), None::<&()>)
-            .await?;
-        self.tabs[i].login_form = state["form"] == true;
-        let flag = (self.tabs[i].network.load(Ordering::Acquire) as u32) >> 16;
-        let fault = match (flag, state["rule"].as_str()) {
-            (2, _) | (_, Some("CHALLENGE_REQUIRED")) => Fault("CHALLENGE_REQUIRED"),
-            (3, _) | (_, Some("ACCESS_DENIED")) => Fault("ACCESS_DENIED"),
-            (1, _) | (_, Some("AUTH_REQUIRED")) => {
-                self.tabs[i].document_auth = true;
-                return Err(Fault("AUTH_REQUIRED"));
+    fn pause_host(
+        &mut self,
+        tab_id: ArrayString<24>,
+        host: &str,
+        fault: Fault,
+        mut response: DocumentResponse,
+    ) -> Result<()> {
+        response.restricted_host =
+            ArrayString::from(host).map_err(|_| Fault("INVALID_OBSERVATION"))?;
+        let pause = SitePause {
+            tab_id,
+            fault,
+            response,
+        };
+        if let Some(index) = self
+            .paused
+            .iter()
+            .position(|p| p.response.restricted_host.as_str() == host)
+        {
+            if self.paused[index].tab_id != tab_id
+                || self.paused[index].response.retry_after_s().unwrap_or(0) > 0
+            {
+                return Err(self.held_site(index));
             }
-            (_, Some("")) => return Ok(()),
+            self.paused[index] = pause;
+            Ok(())
+        } else {
+            self.paused
+                .try_push(pause)
+                .map_err(|_| Fault("PAUSE_LIMIT"))
+        }
+    }
+    fn held_site(&mut self, index: usize) -> Fault {
+        let pause = &self.paused[index];
+        self.failure_response = Some(pause.response);
+        // A request blocked before navigation belongs to the tab that observed the pause.
+        self.inspected = self.tabs.iter().position(|tab| {
+            tab.id == pause.tab_id && tab.page.as_ref().is_some_and(|page| !page.is_closed())
+        });
+        pause.fault
+    }
+    async fn inspect(&mut self, i: usize, handback: bool) -> Result<()> {
+        self.inspected = Some(i);
+        self.failure_response = None;
+        self.tabs[i].login_form = false;
+        self.tabs[i].document_pause = None;
+        let page = self.page(i)?;
+        let tab_id = self.tabs[i].id;
+        // A history commit may precede the new document's execution context. Repeat only the
+        // read, never the history action. Positive page restrictions take effect immediately.
+        let mut reads_left = 8_u8;
+        let (url, saved, state, response) = loop {
+            let current_url = page.url();
+            if current_url == "about:blank" {
+                return if handback {
+                    Err(Fault("HANDOFF_NOT_READY"))
+                } else {
+                    Ok(())
+                };
+            }
+            let url = http_url(&current_url).map_err(|_| Fault("PROTECTED_PAGE"))?;
+            let saved = self.site_pause(&url);
+            if let Some(index) = saved {
+                let pause = &self.paused[index];
+                if !handback
+                    || pause.tab_id != tab_id
+                    || pause.response.retry_after_s().unwrap_or(0) > 0
+                {
+                    return Err(self.held_site(index));
+                }
+            } else if handback && self.paused.iter().any(|pause| pause.tab_id == tab_id) {
+                return Err(Fault("HANDOFF_NOT_READY"));
+            }
+            match page
+                .evaluate::<_, Value>(include_str!("pages/state.js"), None::<&()>)
+                .await
+            {
+                Ok(state) if current_url == page.url() => {
+                    let response = self.tabs[i].response_for(&current_url);
+                    if state["ready"] == true
+                        || state["rule"] != ""
+                        || response.restriction.is_some()
+                    {
+                        break (url, saved, state, response);
+                    }
+                }
+                Ok(_) => (),
+                Err(
+                    playwright_rs::Error::ProtocolError(message)
+                    | playwright_rs::Error::ServerError(message),
+                ) if message.contains("Execution context was destroyed")
+                    || message.contains("Cannot find context")
+                    || message.contains("no execution context") =>
+                {
+                    ()
+                }
+                Err(error) => return Err(error.into()),
+            }
+            reads_left -= 1;
+            if reads_left == 0 {
+                return Err(Fault("DOCUMENT_LOADING"));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        };
+        self.tabs[i].login_form = state["form"] == true;
+        self.failure_response = Some(response);
+        let code = match (response.restriction.map(|f| f.0), state["rule"].as_str()) {
+            (Some("RATE_LIMITED"), _) => Some("RATE_LIMITED"),
+            (_, Some("ACCESS_DENIED")) => Some("ACCESS_DENIED"),
+            (Some("CHALLENGE_REQUIRED"), _) | (_, Some("CHALLENGE_REQUIRED")) => {
+                Some("CHALLENGE_REQUIRED")
+            }
+            (Some("VERIFICATION_PENDING"), _) | (_, Some("VERIFICATION_PENDING")) => {
+                Some("VERIFICATION_PENDING")
+            }
+            (Some("ACCESS_DENIED"), _) => Some("ACCESS_DENIED"),
+            (_, Some("CONSENT_REQUIRED")) => Some("CONSENT_REQUIRED"),
+            (Some("AUTH_REQUIRED"), _) | (_, Some("AUTH_REQUIRED")) => Some("AUTH_REQUIRED"),
+            (_, Some("CONTENT_LIMIT")) => return Err(Fault("CONTENT_LIMIT")),
+            (None, Some("")) => None,
             _ => return Err(Fault("INVALID_OBSERVATION")),
         };
-        let host = ArrayString::from(url.host_str().expect("http host"))
-            .map_err(|_| Fault("INVALID_REQUEST"))?;
-        self.paused
-            .try_push((host, fault))
-            .map_err(|_| Fault("PAUSE_LIMIT"))?;
+        let document_only = matches!(code, Some("AUTH_REQUIRED" | "CONSENT_REQUIRED"));
+        if handback && (code.is_none() || document_only) {
+            if state["ready"] != true {
+                return Err(Fault("HANDOFF_NOT_READY"));
+            }
+            if let Some(index) = saved {
+                // Clear the earlier site hold only on this tab. A replacement 401 keeps sign-in
+                // mandatory for this document; it is not a denial of other pages on the host.
+                let replaced = (200..300).contains(&response.status)
+                    || (code == Some("AUTH_REQUIRED") && response.status == 401);
+                if self.paused[index].response.restriction.is_some() && !replaced {
+                    return Err(self.held_site(index));
+                }
+                self.paused.swap_remove(index);
+            }
+        }
+        let Some(code) = code else {
+            self.failure_response = None;
+            return Ok(());
+        };
+        let fault = Fault(code);
+        if document_only {
+            self.tabs[i].document_pause = Some(fault);
+        } else {
+            self.pause_host(tab_id, url.host_str().expect("HTTP host"), fault, response)?;
+        }
         Err(fault)
+    }
+    async fn observation_access(&mut self, index: usize, allow_document_pause: bool) -> Result<()> {
+        match self.inspect(index, false).await {
+            Err(f)
+                if allow_document_pause && matches!(f.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") =>
+            {
+                Ok(())
+            }
+            checked => checked,
+        }
+    }
+    async fn checked_image(
+        &mut self,
+        index: usize,
+        params: &Value,
+        allow_document_pause: bool,
+    ) -> Result<Value> {
+        let revision = self.tabs[index].observations.revision()?;
+        self.observation_access(index, allow_document_pause).await?;
+        let page = self.page(index)?;
+        let (png, mut image) = self.tabs[index].observations.capture(&page, params).await?;
+        // Do not save even a private artifact if permission changed while Chrome captured it.
+        self.observation_access(index, allow_document_pause).await?;
+        if revision != self.tabs[index].observations.revision()? {
+            return Err(Fault("STALE_IMAGE"));
+        }
+        image["path"] = self.artifacts.save(&png, "png")?["path"].take();
+        Ok(image)
     }
     async fn metadata(&self, i: usize) -> Result<Value> {
         let page = self.page(i)?;
         let url = page.url();
         let parsed = url::Url::parse(&url).ok();
-        let paused = self.tabs[i].document_auth
+        let paused = self.tabs[i].document_pause.is_some()
             || parsed.as_ref().and_then(|u| self.site_pause(u)).is_some()
-            || (self.tabs[i].network.load(Ordering::Acquire) as u32) >> 16 != 0;
+            || self.tabs[i].response_for(&url).restriction.is_some();
         let mut data = json!({"tabId":self.tabs[i].id.as_str(),"selected":i==self.active,"paused":paused,"url":"","title":"","domain":""});
         if !paused && (url == "about:blank" || http_url(&url).is_ok()) {
             let mut title = page.title().await?;
@@ -452,13 +738,14 @@ impl Session {
     pub async fn execute(&mut self, r: &Request) -> Result<Value> {
         self.effect = "none";
         self.inspected = None;
+        self.failure_response = None;
         self.evicted.clear();
         r.validate()?;
         let p = &r.params;
         let mut out = reply(&r.id);
         let op = r.operation.as_str();
         if op == "session_status" {
-            out["data"] = json!({"running":!self.browser.context.is_closed(),"mode":if self.config.headless{"headless"}else{"headed"},"release":self.config.release,"appVersion":VERSION,"actionTimeoutMs":(self.config.action_timeout*1000.0) as u64,"capabilities":{"piAdapter":1,"visualInput":1,"manualMode":true,"boxes":true,"visualVerification":0,"searchEngines":["kagi","google","bing","yahoo","duckduckgo","brave"],"tabPolicy":["strict","lru"]},"blocker":self.browser.blocker});
+            out["data"] = json!({"running":!self.browser.context.is_closed(),"mode":if self.config.headless{"headless"}else{"headed"},"release":self.config.release,"appVersion":VERSION,"actionTimeoutMs":(self.config.action_timeout*1000.0) as u64,"capabilities":{"piAdapter":1,"visualInput":1,"manualMode":true,"boxes":true,"visualVerification":0,"manualPauseRecheck":true,"searchEngines":["kagi","google","bing","yahoo","duckduckgo","brave"],"tabPolicy":["strict","lru"]},"blocker":self.browser.blocker});
             return Ok(out);
         }
         if op == "close" {
@@ -493,7 +780,10 @@ impl Session {
         if !self.config.headless {
             return Err(Fault("MANUAL_ACCESS"));
         }
-        self.sync_tabs().await?;
+        // Explicit handback examines an existing tab. Never create, evict or select a tab for it.
+        if op != "resume" {
+            self.sync_tabs().await?;
+        }
         let mut index = self.selected(p)?;
         let limit = number(p, "maxChars", self.config.text_limit as u64, 1, 100000)? as usize;
         let mut action = p["action"].as_str().unwrap_or(match op {
@@ -571,8 +861,8 @@ impl Session {
                 )?))
                 .wait_until(wait);
             if let Some(url) = location.as_ref() {
-                if let Some(f) = self.site_pause(url) {
-                    return Err(f);
+                if let Some(paused) = self.site_pause(url) {
+                    return Err(self.held_site(paused));
                 }
                 if p.get("tabId").is_none() {
                     if policy == "new" {
@@ -598,33 +888,106 @@ impl Session {
                     }
                 }
             } else {
-                self.inspect(index).await?;
+                match self.inspect(index, false).await {
+                    Err(f)
+                        if matches!(action, "back" | "forward")
+                            && matches!(f.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") =>
+                    {
+                        ()
+                    }
+                    checked => checked?,
+                }
             }
             self.touch(index)?;
             let page = self.page(index)?;
             self.tabs[index].observations.invalidate();
+            let revision = self.tabs[index]
+                .network
+                .lock()
+                .expect("tab network state")
+                .1
+                .revision;
+            if revision == u64::MAX {
+                return Err(Fault("SESSION_LIMIT"));
+            }
             self.effect = "unknown";
-            let response = match action {
+            let navigation = match action {
                 "goto" => {
-                    page.goto(location.expect("URL checked").as_str(), options)
-                        .await?
+                    page.goto(location.as_ref().expect("URL checked").as_str(), options)
+                        .await
                 }
-                "back" => page.go_back(options).await?,
-                "forward" => page.go_forward(options).await?,
-                "reload" => page.reload(options).await?,
+                "back" => page.go_back(options).await,
+                "forward" => page.go_forward(options).await,
+                "reload" => page.reload(options).await,
                 _ => unreachable!(),
             };
+            let response = match navigation {
+                Ok(response) => response,
+                Err(
+                    playwright_rs::Error::ProtocolError(message)
+                    | playwright_rs::Error::ServerError(message),
+                ) if message.lines().next().is_some_and(|line| {
+                    line.split(" at ")
+                        .next()
+                        .and_then(|reason| reason.split_whitespace().last())
+                        == Some("net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+                }) =>
+                {
+                    // Chrome need not commit an empty HTTP error document. Use its main response,
+                    // never an old title, old status, iframe or the URL of the previous page.
+                    self.inspected = Some(index);
+                    let observed = self.tabs[index]
+                        .network
+                        .lock()
+                        .expect("tab network state")
+                        .1;
+                    let reported_url = message
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_once(" at "))
+                        .and_then(|(_, url)| http_url(url).ok());
+                    let expected = location.as_ref().or(reported_url.as_ref());
+                    if observed.revision > revision
+                        && expected.is_some_and(|url| {
+                            let address = document_address(url.as_str());
+                            address == observed.address || address == observed.request_start
+                        })
+                    {
+                        self.effect = "applied";
+                        self.failure_response = Some(observed);
+                        if let Some(fault) = observed.restriction {
+                            if fault.0 != "AUTH_REQUIRED" && !observed.restricted_host.is_empty() {
+                                self.pause_host(
+                                    self.tabs[index].id,
+                                    observed.restricted_host.as_str(),
+                                    fault,
+                                    observed,
+                                )?;
+                            }
+                            return Err(fault);
+                        }
+                    }
+                    return Err(Fault("HTTP_DOCUMENT_REJECTED"));
+                }
+                Err(error) => return Err(error.into()),
+            };
             self.effect = "applied";
-            if let Some(response) = response {
-                let network = &self.tabs[index].network;
-                let old = network.load(Ordering::Acquire);
-                network.store(
-                    (old & !u64::from(u32::MAX))
-                        | u64::from(http_flags(response.status(), response.headers().iter())),
-                    Ordering::Release,
+            if let Some(response) = response
+                && document_address(response.url()) == document_address(&page.url())
+            {
+                let observed = DocumentResponse::received(
+                    response.url(),
+                    response.status(),
+                    response.headers().iter(),
                 );
+                self.tabs[index]
+                    .network
+                    .lock()
+                    .expect("tab network state")
+                    .1
+                    .record(observed);
             }
-            self.inspect(index).await?;
+            self.inspect(index, false).await?;
             if let Some(engine_index) = engine {
                 let args = json!({"engine": self.engines[engine_index], "limit": limit});
                 let mut search: Value = page
@@ -635,19 +998,22 @@ impl Session {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    self.inspect(index).await?;
+                    self.inspect(index, false).await?;
                     search = page
                         .evaluate(include_str!("pages/search.js"), Some(&args))
                         .await?;
                 }
-                self.inspect(index).await?;
+                self.inspect(index, false).await?;
                 let (text, method) = if matches!(
                     search["kind"].as_str(),
                     Some("redirect" | "fallback")
                 ) {
-                    out["warnings"] = json!([
+                    let warning = if search["kind"] == "redirect" {
+                        "The search redirected away from the engine. No fallback engine was used."
+                    } else {
                         "Result markup was not identified. Readable content follows; no second search was sent."
-                    ]);
+                    };
+                    out["warnings"] = json!([warning]);
                     observe::readable(&page).await?
                 } else {
                     let Value::String(text) = search["text"].take() else {
@@ -660,7 +1026,7 @@ impl Session {
                         .as_array_mut()
                         .expect("warning list")
                         .push(json!(
-                            "The engine returned more results than the collection limit."
+                            "The search result count or a result field exceeded its collection limit."
                         ));
                 }
                 let data = &mut out["data"];
@@ -714,12 +1080,6 @@ impl Session {
             };
         } else {
             let page = self.page(index)?;
-            let guard = self.inspect(index).await;
-            if !(matches!(op, "snapshot" | "screenshot")
-                && guard.as_ref().is_err_and(|e| e.0 == "AUTH_REQUIRED"))
-            {
-                guard?;
-            }
             let delay = number(
                 p,
                 "waitAfterMs",
@@ -727,17 +1087,33 @@ impl Session {
                 0,
                 if op == "screenshot" { 10000 } else { 30000 },
             )?;
-            match op {
-                "resume" => {
-                    if !flag(p, "confirmed")? {
-                        return Err(Fault("INVALID_REQUEST"));
-                    }
+            // A delay may replace the page: check permission immediately before capture.
+            if op == "screenshot" && delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if op == "resume" {
+                if !flag(p, "confirmed")? {
+                    return Err(Fault("INVALID_REQUEST"));
                 }
+                if page.is_closed() {
+                    return Err(Fault("TAB_NOT_FOUND"));
+                }
+                let tab = &self.tabs[index];
+                if tab.document_pause.is_none() && !self.paused.iter().any(|p| p.tab_id == tab.id) {
+                    return Err(Fault("NO_PENDING_PAUSE"));
+                }
+            }
+            if !matches!(op, "screenshot" | "resume") {
+                self.observation_access(index, op == "snapshot").await?;
+            }
+            match op {
+                "resume" => self.inspect(index, true).await?,
                 "snapshot" => {
                     self.tabs[index]
                         .observations
                         .snapshot(&page, flag(p, "boxes")?, &mut self.scratch)
                         .await?;
+                    self.observation_access(index, true).await?;
                     out["truncation"] = observe::text_result(
                         &self.scratch,
                         limit,
@@ -748,7 +1124,7 @@ impl Session {
                 }
                 "extract" => {
                     let (text, method) = observe::readable(&page).await?;
-                    self.inspect(index).await?;
+                    self.inspect(index, false).await?;
                     out["truncation"] = observe::text_result(
                         &text,
                         limit,
@@ -765,11 +1141,7 @@ impl Session {
                     }
                 }
                 "screenshot" => {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    let image = self.tabs[index]
-                        .observations
-                        .capture(&page, p, &mut self.artifacts)
-                        .await?;
+                    let image = self.checked_image(index, p, true).await?;
                     out["data"]["path"] = json!(image["path"]);
                     out["data"]["image"] = image;
                 }
@@ -838,13 +1210,10 @@ impl Session {
                     self.touch(index)?;
                     self.sync_tabs().await?;
                     index = self.active;
-                    self.inspect(index).await?;
                     if visual || action == "wait" {
-                        let after = self.page(index)?;
-                        out["data"]["image"] = self.tabs[index]
-                            .observations
-                            .capture(&after, &json!({}), &mut self.artifacts)
-                            .await?;
+                        out["data"]["image"] = self.checked_image(index, &json!({}), false).await?;
+                    } else {
+                        self.inspect(index, false).await?;
                     }
                 }
                 _ => return Err(Fault("UNSUPPORTED")),
@@ -861,7 +1230,7 @@ impl Session {
         }
         if self.inspected == Some(index)
             && self.tabs[index].login_form
-            && !self.tabs[index].document_auth
+            && self.tabs[index].document_pause.is_none()
         {
             out["data"]["authentication"] = json!({"state": "form-present", "required": false});
         }

@@ -58,7 +58,22 @@ impl Fault {
     pub fn message(self) -> &'static str {
         match self.0 {
             "AUTH_REQUIRED" => "This document requires sign-in. Public pages remain available.",
+            "CONSENT_REQUIRED" => {
+                "This document needs a consent decision. Return control to a person; other public pages remain available."
+            }
+            "VERIFICATION_PENDING" => {
+                "Verification is pending on the existing page. No request was repeated; return control to a person."
+            }
             "CHALLENGE_REQUIRED" => "This page requests verification. Return control to a person.",
+            "RATE_LIMITED" => {
+                "The site rate-limited this request. Do not repeat it. Other sites remain available."
+            }
+            "NO_PENDING_PAUSE" => {
+                "No outstanding pause belongs to this tab. No page was inspected."
+            }
+            "HANDOFF_NOT_READY" => {
+                "The paused document is no longer current or is not ready. Its site pause was retained."
+            }
             "ACCESS_DENIED" => "The site denied access. The request was not repeated.",
             "BLOCKER_NOT_INSTALLED" => {
                 "The official Store blocker is missing. Existing profile preferences were preserved."
@@ -89,6 +104,9 @@ impl Fault {
             "BLOCKER_STORE_TIMEOUT" => {
                 "Chrome did not finish installing the Store blocker before the deadline."
             }
+            "BROWSER_LAUNCH_POLICY" => {
+                "Setup could not confirm that the driver preserves Chrome's third-party storage isolation."
+            }
             "PROFILE_DOWNGRADE_BLOCKED" => {
                 "The selected browser is older than the browser that last opened this profile."
             }
@@ -106,6 +124,13 @@ impl Fault {
             "INVALID_REQUEST" => "The request is not valid for this operation.",
             "CANCELLED" => "The operation was cancelled and was not retried.",
             "TIMEOUT" => "The operation exceeded its deadline and was not retried.",
+            "HTTP_DOCUMENT_REJECTED" => {
+                "Chrome did not display the HTTP response. No request was repeated."
+            }
+            "DOCUMENT_LOADING" => {
+                "The document is still changing. Observe the current tab later; do not repeat the action."
+            }
+            "TAB_NOT_FOUND" => "That tab is no longer open in this browser session.",
             "STALE_REFERENCE" => "Take a new snapshot before using this reference.",
             "STALE_IMAGE" => "Take a new viewport screenshot before using these coordinates.",
             _ => "The operation did not complete.",

@@ -6,7 +6,10 @@ use playwright_rs::{
     protocol::{AriaSnapshotMode, AriaSnapshotOptions},
 };
 use serde_json::{Value, json};
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::{Arc, Mutex},
+};
 
 pub fn number(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     match p.get(key) {
@@ -34,6 +37,9 @@ pub struct Observations {
     nonce: ArrayString<32>,
     references: Vec<ArrayString<48>>,
     document: Option<Value>,
+    pub(crate) frame_revision: Arc<Mutex<u64>>,
+    snapshot_revision: u64,
+    image_revision: u64,
     image: Option<(ArrayString<32>, Value, [f64; 4], u32, u32)>,
 }
 impl Default for Observations {
@@ -42,11 +48,21 @@ impl Default for Observations {
             nonce: ArrayString::new(),
             references: Vec::with_capacity(8192),
             document: None,
+            frame_revision: Arc::new(Mutex::new(0)),
+            snapshot_revision: 0,
+            image_revision: 0,
             image: None,
         }
     }
 }
 impl Observations {
+    pub(crate) fn revision(&self) -> Result<u64> {
+        let revision = *self.frame_revision.lock().expect("frame revision");
+        if revision as u32 == u32::MAX {
+            return Err(Fault("SESSION_LIMIT"));
+        }
+        Ok(revision)
+    }
     pub fn invalidate(&mut self) {
         self.nonce.clear();
         self.references.clear();
@@ -57,6 +73,7 @@ impl Observations {
         self.invalidate();
         buffer.clear();
         self.nonce = identifier()?;
+        let revision = self.revision()?;
         let before: Value = page
             .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
             .await?;
@@ -168,10 +185,11 @@ impl Observations {
         let after: Value = page
             .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
             .await?;
-        if before != after {
+        if before != after || self.revision()? != revision {
             self.invalidate();
             return Err(Fault("STALE_REFERENCE"));
         }
+        self.snapshot_revision = revision;
         self.document = Some(before);
         Ok(())
     }
@@ -188,20 +206,16 @@ impl Observations {
         let current: Value = page
             .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
             .await?;
-        if self.document.as_ref() != Some(&current) {
+        if self.document.as_ref() != Some(&current) || self.revision()? != self.snapshot_revision {
             return Err(Fault("STALE_REFERENCE"));
         }
         let mut selector = ArrayString::new();
         write!(selector, "aria-ref={raw}").expect("bounded reference");
         Ok(selector)
     }
-    pub async fn capture(
-        &mut self,
-        page: &Page,
-        params: &Value,
-        artifacts: &mut Artifacts,
-    ) -> Result<Value> {
+    pub async fn capture(&mut self, page: &Page, params: &Value) -> Result<(Vec<u8>, Value)> {
         self.image = None;
+        let revision = self.revision()?;
         let full = flag(params, "fullPage")?;
         let geometry: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
         let get = |i: usize| {
@@ -256,23 +270,26 @@ impl Observations {
         let width = u32::from_be_bytes(png[16..20].try_into().expect("PNG dimension"));
         let height = u32::from_be_bytes(png[20..24].try_into().expect("PNG dimension"));
         let after: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
-        if geometry != after || width == 0 || height == 0 {
+        if geometry != after || width == 0 || height == 0 || self.revision()? != revision {
             return Err(Fault("STALE_IMAGE"));
         }
-        let artifact = artifacts.save(&png, "png")?;
         let image = if full {
             None
         } else {
             let id = identifier()?;
+            self.image_revision = revision;
             self.image = Some((id, after, rect, width, height));
             Some(id)
         };
-        Ok(json!({
-            "path": artifact["path"], "format": "png", "mimeType": "image/png",
-            "imageId": image.as_ref().map(|v| v.as_str()), "width": width, "height": height,
-            "fullPage": full, "coordinateSpace": "image",
-            "viewportRect": if full {Value::Null} else {json!({"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]})}
-        }))
+        Ok((
+            png,
+            json!({
+                "format": "png", "mimeType": "image/png",
+                "imageId": image.as_ref().map(|v| v.as_str()), "width": width, "height": height,
+                "fullPage": full, "coordinateSpace": "image",
+                "viewportRect": if full {Value::Null} else {json!({"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]})}
+            }),
+        ))
     }
     pub async fn point(&self, page: &Page, params: &Value) -> Result<(f64, f64)> {
         let (id, geometry, rect, width, height) =
@@ -281,7 +298,7 @@ impl Observations {
             return Err(Fault("STALE_IMAGE"));
         }
         let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
-        if &now != geometry {
+        if &now != geometry || self.revision()? != self.image_revision {
             return Err(Fault("STALE_IMAGE"));
         }
         let x = params["x"]
@@ -305,7 +322,7 @@ impl Observations {
             return Err(Fault("STALE_IMAGE"));
         }
         let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
-        if &now != geometry {
+        if &now != geometry || self.revision()? != self.image_revision {
             return Err(Fault("STALE_IMAGE"));
         }
         Ok(())

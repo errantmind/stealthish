@@ -4,7 +4,7 @@ A Rust executable and async Rust client for retail Chrome. One foreground backen
 
 ## Use with Pi
 
-Use the matching `rust-browser-interface` branch of [pi-extensions](https://github.com/errantmind/pi-extensions). For published native releases, Pi selects the host executable, verifies the manifest and binary against GitHub's asset digests, runs `ensure`, and sends requests over stdin. The adapter also recognizes the previous wheel format during rollout. Do not publish a native prerelease until installed Pi clients understand it: they discover prereleases automatically.
+Use the browser extension on [pi-extensions `master`](https://github.com/errantmind/pi-extensions). For published native releases, Pi selects the host executable, verifies the manifest and binary against GitHub's asset digests, runs `ensure`, and sends requests over stdin. The adapter also recognizes the previous wheel format during rollout. Do not publish a native prerelease until installed Pi clients understand it: they discover prereleases automatically.
 
 For an unpublished native release, set `PI_STEALTHISH_NATIVE_MANIFEST` to the absolute path of **your own trusted local build** and `PI_STEALTHISH_DATA_DIR` to a separate absolute data directory before starting Pi. This opts in to that local build instead of GitHub. Unset both to return to normal release selection.
 
@@ -21,6 +21,8 @@ Send one JSON line at a time and read the reply before sending the next:
 ```
 
 Other operations: `snapshot`, `interact`, `tabs`, `screenshot`, `search`, `restart`, `session_status`. Snapshots have optional boxes and opaque references. Screenshots may be cropped; ordinary visual input consumes its image ID. Extraction reads the browser-loaded page. Text and image artifacts stay under `artifacts/`. Kagi is the default of six supported search engines. A sign-in form on an otherwise public page does not itself pause browsing. Explicit `run --headed` permits manual access and blocks automated inspection and input.
+
+In the unpublished candidate, `AUTH_REQUIRED` and `CONSENT_REQUIRED` apply to the document, not every page on its host. A site denial, pending verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay when known. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. This reads the open tab without navigation or input. It cannot recover a closed tab, clear an active rate limit, submit consent, or repeat a search. A frame change invalidates earlier references and images.
 
 The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operation, &params).await`, and `close().await`. It uses the same selected native CLI and ownership lock as Pi. Use `BrowserSession::open_with_mode(&data_dir, BrowserMode::Manual)` for explicit manual access. If an operation is interrupted, close the session; do not replay uncertain input. The dev17 Python import API is not present.
 
@@ -44,6 +46,6 @@ cargo run --locked --release --features packaging --bin package-release -- \
   target/x86_64-pc-windows-gnu/release/stealthish.exe dist
 ```
 
-The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish.
+The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish. Before release, check both retail pins against [Google’s desktop security updates](https://chromereleases.googleblog.com/search/label/Stable%20updates). When Chrome or the driver changes, verify that an embedded origin cannot read the same origin’s storage under a different top-level site.
 
 See [DESIGN.md](DESIGN.md). The complete Python source, original driver adaptations, and detector runners remain available at [v0.1.0.dev17](https://github.com/errantmind/stealthish/tree/v0.1.0.dev17). Results recorded for that driver do not describe stock Playwright.

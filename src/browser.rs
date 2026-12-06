@@ -5,6 +5,16 @@ use playwright_rs::{BrowserContext, BrowserContextOptions, Playwright, api::Igno
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
+// Playwright 1.64.0 matches ignoreDefaultArgs by the entire argument, not by feature.
+// Replace that one argument; keep the stock driver and all its other switches.
+const DRIVER_DISABLED_FEATURES: &str = concat!(
+    "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,",
+    "DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,",
+    "PaintHolding,ThirdPartyStoragePartitioning,BlockOriginHeaderModificationOnRedirect,",
+    "Translate,AutoDeElevate,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,",
+    "msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion"
+);
+
 pub struct Browser {
     pub(crate) context: BrowserContext,
     driver: Playwright,
@@ -35,7 +45,13 @@ impl Browser {
         let profile = profile.to_str().ok_or(Fault("INVALID_CONFIG"))?;
         let driver = Playwright::launch().await?;
         let launch = |first: bool| {
+            let mut args =
+                vec![DRIVER_DISABLED_FEATURES.replace(",ThirdPartyStoragePartitioning,", ",")];
+            if first {
+                args.push("--force-first-run".into());
+            }
             let options = BrowserContextOptions::builder()
+                .args(args)
                 .executable_path(executable.into())
                 .headless(config.headless)
                 .chromium_sandbox(true)
@@ -47,15 +63,11 @@ impl Browser {
                         "--disable-default-apps",
                         "--disable-background-networking",
                         "--disable-component-update",
+                        DRIVER_DISABLED_FEATURES,
                     ]
                     .map(String::from)
                     .into(),
                 ));
-            let options = if first {
-                options.args(vec!["--force-first-run".into()])
-            } else {
-                options
-            };
             driver
                 .chromium()
                 .launch_persistent_context_with_options(profile, options.build())
@@ -74,6 +86,24 @@ impl Browser {
                 context = launch(true).await?;
                 page = context.new_page().await?;
                 blocker::policy(&page).await?;
+            }
+            // On activation only, catch a driver change that puts the privacy override back.
+            if maintenance {
+                let fault = Fault("BROWSER_LAUNCH_POLICY");
+                page.goto("chrome://version/", None)
+                    .await
+                    .map_err(|_| fault)?;
+                let safe: bool = page.evaluate(r#"() => {
+                    if (location.href !== 'chrome://version/') return false;
+                    const line = document.getElementById('command_line')?.textContent;
+                    if (!line || line.length > 65536) return false;
+                    const lists = Array.from(line.matchAll(/(?:^|[\s"])--disable-features=(?:"([^"]*)"|([^\s"]+))/g));
+                    return lists.length > 0 && lists.every(([, quoted, plain]) =>
+                        (quoted ?? plain).split(',').every(f => f.split(/[<:]/, 1)[0] !== 'ThirdPartyStoragePartitioning'));
+                }"#, None::<&()>).await.map_err(|_| fault)?;
+                if !safe {
+                    return Err(fault);
+                }
             }
             let record = blocker::verify(&context, &page, initialize, maintenance, initial).await?;
             let blank = context.new_page().await?;

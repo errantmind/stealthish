@@ -1,14 +1,14 @@
 {
   "type": "retail-pe-7z",
-  "size": 525302696,
+  "size": 537891240,
   "payload": {
     "offset": 20360,
-    "size": 516820936,
-    "sha256": "ef77983f742ddff5f942a9bae9d8d944267cdd234f6aae62054a2828c84a53ab"
+    "size": 529530350,
+    "sha256": "f51ff1ee113ec89e991d9565fdb391f9b5acf9349b493b4b6bc680e6fe25d2ef"
   },
   "executable": "Chrome-bin/chrome.exe",
-  "supportedMajor": 156,
-  "version": "156.0.8078.80",
-  "url": "https://dl.google.com/release2/chrome/aczq54y7kwp55hzkkdtm7qgz2x6a_156.0.8078.80/156.0.8078.80_chrome_installer_uncompressed.exe",
-  "sha256": "43cca215206b634b89d226ed71522c7f58c5430b8559b92e782dd7bd77add7cc"
+  "supportedMajor": 158,
+  "version": "158.0.8127.108",
+  "url": "https://dl.google.com/release2/chrome/ix64egnrqwfhwh52e73wysmu5i_158.0.8127.108/158.0.8127.108_chrome_installer_uncompressed.exe",
+  "sha256": "40f774f330cd4a5bb80bfb503219cecb3181016920d806da180786f44f9e7dfe"
 }

@@ -188,7 +188,7 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
             &format!(
                 "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/{filename}"
             ),
-            "be1a1e161419f5c8272432f6860912550d8e29985e925913fa800493a0d0c955",
+            "fad824640cf22c30d0107952e4fa725da307e249e3401ffce67106e9229d6c78",
         )?;
         let mut source = File::open(deb)?;
         let mut magic = [0u8; 8];
