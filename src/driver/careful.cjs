@@ -16,7 +16,8 @@ function lognormal(median, spread) {
   return median * Math.exp(normal * spread);
 }
 function state() {
-  return { points: new Float64Array(STEPS * 3), count: 0, initialized: false };
+  return { points: new Float64Array(STEPS * 3), count: 0, initialized: false,
+    wheelRemaining: 0, wheelLast: 0, wheelX: 0, wheelY: 0 };
 }
 function stroke(plan, sx, sy, ex, ey, duration) {
   invariant(plan.points.length === STEPS * 3);
@@ -34,9 +35,17 @@ function stroke(plan, sx, sy, ex, ey, duration) {
   const amplitude = Math.min(1.5, distance * 0.02) * random(-1, 1);
   const waves = random(0.5, 1.5), phase = random(0, Math.PI);
   const beginning = plan.count;
-  let lastX = sx, lastY = sy, previous = 0;
+  let lastX = sx, lastY = sy, previous = 0, pending = 0, elapsed = 0, clock = 1;
   for (let step = 1; step <= steps; ++step) {
     const time = Math.min(1, (step + (step < steps ? random(-0.2, 0.2) : 0)) / steps);
+    // Separate the motor clock from path sampling. Using one jittered time for
+    // both cancels speed variation near the curve's middle. Correlate successive
+    // rates, then normalize this stroke to its planned total duration below.
+    clock = Math.max(0.5, Math.min(1.75, clock * 0.6 + lognormal(1, 0.3) * 0.4));
+    const interval = (time - previous) * total * clock;
+    pending += interval;
+    elapsed += interval;
+    previous = time;
     let x = ex, y = ey;
     if (step === steps) {
       if (Math.abs(x - lastX) < 1 && Math.abs(y - lastY) < 1) {
@@ -44,7 +53,7 @@ function stroke(plan, sx, sy, ex, ey, duration) {
         const offset = (plan.count - 1) * 3;
         plan.points[offset] = x;
         plan.points[offset + 1] = y;
-        plan.points[offset + 2] += (time - previous) * total;
+        plan.points[offset + 2] += pending;
         break;
       }
     } else {
@@ -59,12 +68,16 @@ function stroke(plan, sx, sy, ex, ey, duration) {
     const offset = plan.count++ * 3;
     plan.points[offset] = x;
     plan.points[offset + 1] = y;
-    plan.points[offset + 2] = (time - previous) * total;
-    previous = time;
+    plan.points[offset + 2] = pending;
+    pending = 0;
     lastX = x;
     lastY = y;
   }
   invariant(plan.count <= STEPS);
+  if (plan.count > beginning) {
+    invariant(Number.isFinite(elapsed) && elapsed > 0);
+    for (let index = beginning; index < plan.count; ++index) plan.points[index * 3 + 2] *= total / elapsed;
+  }
 }
 async function move(mouse, progress, x, y, options) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('Invalid pointer coordinates');
@@ -91,12 +104,11 @@ async function move(mouse, progress, x, y, options) {
   } else {
     stroke(plan, mouse._x, mouse._y, x, y);
   }
-  let scheduled = performance.now();
   for (let step = 0; step < plan.count; ++step) {
     const offset = step * 3;
-    scheduled += plan.points[offset + 2];
-    const delay = scheduled - performance.now();
-    if (delay > 0) await progress.wait(delay);
+    // Preserve the reviewed per-event interval. If a dispatch is slow, do not
+    // compress later events into a catch-up burst to reach a nominal end time.
+    await progress.wait(plan.points[offset + 2]);
     // Record a dispatched position before waiting for its acknowledgement.
     mouse._x = plan.points[offset];
     mouse._y = plan.points[offset + 1];
@@ -114,7 +126,7 @@ async function click(mouse, progress, x, y, options) {
       await mouse.down(progress, { ...options, clickCount: index });
       await progress.wait(options.delay ?? random(80, 200));
     } finally {
-      await mouse.up(progress, { ...options, clickCount: index });
+      await mouse.up(releaseProgress(progress), { ...options, clickCount: index });
     }
     if (index < count) await progress.wait(options.delay ?? random(60, 140));
   }
@@ -122,12 +134,67 @@ async function click(mouse, progress, x, y, options) {
 function typingState() {
   const releases = new Array(8);
   for (let index = 0; index < releases.length; ++index) releases[index] = { active: false, key: '', physical: '', due: 0 };
-  return { releases, shift: false, shiftDue: undefined };
+  const fieldSegments = new Array(12);
+  for (let index = 0; index < fieldSegments.length; ++index) fieldSegments[index] = { kind: '', x: 0, y: 0 };
+  return { releases, shift: false, shiftDue: undefined,
+    shortcutKeys: new Array(8).fill(''), shortcutBusy: false,
+    fieldNodes: new Array(256), fieldSegments, fieldBusy: false };
 }
 function hold() {
   const low = 70, high = 190;
   return Math.min(high * 2, Math.max(low / 2,
     lognormal(Math.sqrt(low * high), (Math.log(high) - Math.log(low)) / (2 * 1.6449))));
+}
+// Only key/button releases use a separate deadline after cancellation. Do not
+// use this progress object for a key-down, text insertion, click or movement.
+function releaseProgress(progress) {
+  if (!progress.signal.aborted) return progress;
+  const signal = AbortSignal.timeout(1000);
+  return { ...progress, signal, async race(promise) {
+    signal.throwIfAborted();
+    let rejectAbort;
+    const aborted = new Promise((_, reject) => { rejectAbort = reject; });
+    const stop = () => rejectAbort(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      return await Promise.race([...(Array.isArray(promise) ? promise : [promise]), aborted]);
+    } finally { signal.removeEventListener('abort', stop); }
+  }};
+}
+async function press(keyboard, progress, key, options) {
+  if (!key || key.length > 256) throw new Error('Key combination limit');
+  const state = keyboard._stealthishTyping;
+  if (state.shortcutBusy) throw new Error('Concurrent key press');
+  let count = 0, dispatched = 0, token = '';
+  state.shortcutBusy = true;
+  try {
+    for (const character of key) {
+      if (character === '+' && token) {
+        if (count === state.shortcutKeys.length) throw new Error('Key combination limit');
+        state.shortcutKeys[count++] = token;
+        token = '';
+      } else token += character;
+    }
+    if (!token || count === state.shortcutKeys.length) throw new Error('Key combination limit');
+    state.shortcutKeys[count++] = token;
+    // Validate the complete chord before pressing its first modifier.
+    for (let index = 0; index < count; ++index) keyboard._keyDescriptionForString(state.shortcutKeys[index]);
+    for (let index = 0; index < count; ++index) {
+      ++dispatched;
+      await keyboard.down(progress, state.shortcutKeys[index]);
+    }
+    await progress.wait(options.delay ?? hold());
+  } finally {
+    const cleanup = releaseProgress(progress);
+    let failed;
+    for (let index = dispatched - 1; index >= 0; --index) {
+      try { await keyboard.up(cleanup, state.shortcutKeys[index]); }
+      catch (error) { failed ??= error; }
+    }
+    for (let index = 0; index < count; ++index) state.shortcutKeys[index] = '';
+    state.shortcutBusy = false;
+    if (failed) throw failed;
+  }
 }
 function keyGap(previous, key) {
   const left = 'qwertasdfgzxcvb`12345~!@#$%';
@@ -228,15 +295,22 @@ async function type(keyboard, progress, text, options) {
     }
     await flush(keyboard, progress, Infinity);
   } finally {
+    const cleanup = releaseProgress(progress);
+    let failed;
     for (const release of state.releases) {
       if (release.active) {
-        await keyboard.up(progress, !state.shift && /^[A-Z]$/.test(release.key) ? release.key.toLowerCase() : release.key).catch(() => {});
+        try { await keyboard.up(cleanup, !state.shift && /^[A-Z]$/.test(release.key) ? release.key.toLowerCase() : release.key); }
+        catch (error) { failed ??= error; }
         release.active = false;
       }
     }
-    if (state.shift) await keyboard.up(progress, 'Shift').catch(() => {});
+    if (state.shift) {
+      try { await keyboard.up(cleanup, 'Shift'); }
+      catch (error) { failed ??= error; }
+    }
     state.shift = false;
     state.shiftDue = undefined;
+    if (failed) throw failed;
   }
 }
 async function wheel(mouse, progress, deltaX, deltaY) {
@@ -246,11 +320,22 @@ async function wheel(mouse, progress, deltaX, deltaY) {
   const steps = Math.ceil(Math.max(Math.abs(deltaX), Math.abs(deltaY)) / notch);
   if (steps === 0) return;
   invariant(steps <= 1000);
-  const acceleration = Math.round(random(2, 3)), deceleration = Math.round(random(2, 3));
-  let flick = Math.floor(random(2, 6));
+  const plan = mouse._stealthishPointer;
+  const directionX = Math.sign(deltaX), directionY = Math.sign(deltaY);
+  if (performance.now() - plan.wheelLast > 1000 || plan.wheelX !== directionX || plan.wheelY !== directionY)
+    plan.wheelRemaining = 0;
+  plan.wheelX = directionX; plan.wheelY = directionY;
   let sentX = 0, sentY = 0;
-  await progress.wait(random(150, 400));
   for (let index = 0; index < steps; ++index) {
+    // A finger movement can span successive one-notch API calls. Retain the
+    // burst until its end, a direction change or a pause; a transport boundary
+    // is not a new physical gesture. Use the reviewed fast/slow wheel timing.
+    if (plan.wheelRemaining === 0) {
+      plan.wheelRemaining = Math.floor(random(2, 6));
+      await progress.wait(random(250, 600) + random(40, 120));
+    } else {
+      await progress.wait(random(100, 200));
+    }
     // Use full notches, followed by the exact remaining distance. A diagonal
     // scroll retains its direction; never round a requested distance away.
     const fraction = Math.min(1, (index + 1) * notch / Math.max(Math.abs(deltaX), Math.abs(deltaY)));
@@ -259,17 +344,217 @@ async function wheel(mouse, progress, deltaX, deltaY) {
     await mouse._raw.wheel(progress, mouse._x, mouse._y, mouse._buttons,
       mouse._keyboard._modifiers(), x - sentX, y - sentY);
     sentX = x; sentY = y;
-    if (index + 1 === steps) break;
-    if (--flick <= 0) {
-      flick = Math.floor(random(2, 6));
-      await progress.wait(random(250, 600) + random(40, 120));
-    } else {
-      await progress.wait(index < acceleration || index >= steps - deceleration ? random(250, 600) : random(100, 200));
-    }
+    plan.wheelLast = performance.now();
+    --plan.wheelRemaining;
+    invariant(plan.wheelRemaining >= 0);
+    invariant(plan.wheelRemaining <= 4);
   }
   invariant(sentX === deltaX);
   invariant(sentY === deltaY);
 }
-module.exports = { state, move, click, typingState, type, hold, wheel };
+const DATE_PATTERNS = {
+  date: /^(?<year>\d{4,6})-(?<month>\d{2})-(?<day>\d{2})$/,
+  month: /^(?<year>\d{4,6})-(?<month>\d{2})$/,
+  week: /^(?<year>\d{4,6})-W(?<week>\d{2})$/,
+  time: /^(?<hour>\d{2}):(?<minute>\d{2})(?::(?<second>\d{2})(?:\.(?<millisecond>\d{1,3}))?)?$/,
+  'datetime-local': /^(?<year>\d{4,6})-(?<month>\d{2})-(?<day>\d{2})T(?<hour>\d{2}):(?<minute>\d{2})(?::(?<second>\d{2})(?:\.(?<millisecond>\d{1,3}))?)?$/,
+};
+// Inspect through the existing utility world; never set the field value or its
+// selection from script. Handle identity, frame routing and shadow roots stay in
+// the driver. Return lengths, not field contents, to the motor layer.
+async function fieldState(element, progress, requireEditable, frameVisible = true) {
+  return await progress.race(element.evaluateInUtility(async ([injected, node, options]) => {
+    const target = injected.retarget(node, 'follow-label');
+    if (!target || !target.isConnected) return 'error:notconnected';
+    const tag = target.nodeName.toLowerCase();
+    const inputType = tag === 'input' ? target.type.toLowerCase() : '';
+    // Colour controls do not satisfy the driver's editable state. Reach our
+    // explicit unsupported-operation result instead of waiting for that state.
+    const states = options.requireEditable && inputType !== 'color' ? ['visible', 'enabled', 'editable'] : ['visible', 'enabled'];
+    const missing = await injected.checkElementStates(target, states, options.frameVisible);
+    if (missing) return missing;
+    const editable = target.isContentEditable;
+    const active = target.getRootNode().activeElement;
+    const focused = active === target || (editable && active && target.contains(active));
+    const text = tag === 'input' || tag === 'textarea' ? target.value : editable ? target.textContent : '';
+    const textField = tag === 'textarea' || editable || (tag === 'input' &&
+      ['', 'email', 'number', 'password', 'search', 'tel', 'text', 'url'].includes(inputType));
+    return { kind: textField ? 'text' : 'native', tag, inputType, focused: !!focused,
+      length: text.length, caretEnd: target.selectionStart === text.length && target.selectionEnd === text.length };
+  }, { requireEditable, frameVisible }));
+}
+async function focus(element, progress, options, mode, frameVisible = true) {
+  invariant(mode === 'fill' || mode === 'type' || mode === 'press');
+  const before = await element._retryAction(progress, 'focus', action =>
+    fieldState(element, action, mode === 'fill', frameVisible), options);
+  if (typeof before === 'string') return before;
+  if (before.length > 65536) throw new Error('Input text limit');
+  await progress.wait(mode === 'press' ? random(50, 150) : random(1000, 2000));
+  if (!before.focused) {
+    const clicked = await element._click(progress, options, false, frameVisible);
+    if (clicked !== 'done') return clicked;
+    const after = await fieldState(element, progress, mode === 'fill', frameVisible);
+    if (typeof after === 'string') throw new Error('Input target changed after click');
+    if (!after.focused) throw new Error('Input target did not receive focus');
+    if (mode === 'type' && after.kind === 'text' && !after.caretEnd) {
+      await element._page.keyboard.press(progress, after.tag === 'input' ? 'End' : 'ControlOrMeta+End');
+    }
+  }
+  await progress.wait(random(100, 250));
+  return 'done';
+}
+async function fill(element, progress, value, options, frameVisible, box) {
+  if (value.length > 65536) throw new Error('Input text limit');
+  const info = await element._retryAction(progress, 'fill', action =>
+    fieldState(element, action, true, frameVisible), options);
+  if (typeof info === 'string') return info;
+  const keyboard = element._page.keyboard;
+  if (info.kind !== 'text') {
+    if (info.inputType === 'color') throw new Error('Input opens a native colour picker; native input is unsupported');
+    value = value.trim();
+    if (info.inputType === 'range') {
+      const range = await progress.race(element.evaluateInUtility(([injected,node]) => {
+        const target = injected.retarget(node, 'follow-label');
+        if (!target || !target.isConnected) throw new Error('Input target disconnected');
+        const style = getComputedStyle(target), box = target.getBoundingClientRect();
+        return { min: target.min === '' ? 0 : Number(target.min), max: target.max === '' ? 100 : Number(target.max),
+          step: target.step === 'any' ? 0 : target.step === '' ? 1 : Number(target.step),
+          width: box.width, height: box.height, borderX: parseFloat(style.borderLeftWidth), borderY: parseFloat(style.borderTopWidth),
+          vertical: style.writingMode.startsWith('vertical'), rtl: style.direction === 'rtl' };
+      }, {}));
+      if (!value || !Number.isFinite(Number(value)) || !Number.isFinite(range.min) || !Number.isFinite(range.max) ||
+          !Number.isFinite(range.step) || range.step < 0 || range.max < range.min) throw new Error('Invalid slider value or bounds');
+      let wanted = Math.min(range.max, Math.max(range.min, Number(value)));
+      if (range.step) wanted = Math.min(range.max, range.min + Math.round((wanted-range.min)/range.step)*range.step);
+      let fraction = range.max === range.min ? 0.5 : (wanted-range.min)/(range.max-range.min);
+      if (range.rtl && !range.vertical) fraction = 1-fraction;
+      const inset = Math.min(8, (range.vertical ? range.height : range.width)/4);
+      const position = { x: range.width/2-range.borderX, y: range.height/2-range.borderY };
+      if (range.vertical) position.y = range.height-inset-fraction*(range.height-2*inset)-range.borderY;
+      else position.x = inset+fraction*(range.width-2*inset)-range.borderX;
+      await progress.wait(random(1000,2000));
+      const clicked = await element._click(progress, {...options,position}, false, frameVisible);
+      if (clicked !== 'done') throw new Error('Slider target changed');
+      for (let index=0; index<400; ++index) {
+        const current = Number(await element.inputValue(progress));
+        if (!Number.isFinite(current)) throw new Error('Invalid slider observation');
+        if (Math.abs(current-wanted)<1e-9) return 'done';
+        const increase = current < wanted;
+        const key = increase !== range.rtl ? 'ArrowRight' : 'ArrowLeft';
+        await keyboard.press(progress,key);
+        await progress.wait(random(40,110));
+        if (Number(await element.inputValue(progress)) === current) break;
+      }
+      throw new Error('Slider did not reach the requested value');
+    }
+    const pattern = DATE_PATTERNS[info.inputType];
+    const parts = pattern?.exec(value)?.groups;
+    if (!parts) throw new Error('Unsupported field or malformed native date/time value');
+    const state = keyboard._stealthishTyping;
+    if (state.fieldBusy) throw new Error('Concurrent native field operation');
+    state.fieldBusy = true;
+    let target, queued = 0, segmentCount = 0;
+    try {
+      const handle = await progress.race(element._evaluateHandleInUtility(([injected,node]) => injected.retarget(node,'follow-label'), {}));
+      if (typeof handle === 'string') throw new Error('Native editor disappeared');
+      target = handle;
+      if (!target._objectId) throw new Error('Native editor disappeared');
+      const session = element._page.delegate._sessionForHandle(target)._client;
+      const described = await progress.race(session.send('DOM.describeNode',{objectId:target._objectId,depth:-1,pierce:true}));
+      const own = (await progress.race(session.send('DOM.getBoxModel',{objectId:target._objectId}))).model.border;
+      const border = await progress.race(element.evaluateInUtility(([injected,node]) => {
+        const style=getComputedStyle(injected.retarget(node,'follow-label'));
+        return [parseFloat(style.borderLeftWidth),parseFloat(style.borderTopWidth)];
+      },{}));
+      state.fieldNodes[queued++]=described.node;
+      for (let index=0; index<queued; ++index) {
+        const node=state.fieldNodes[index];
+        const attributes=node.attributes ?? [];
+        let pseudo='';
+        for (let at=0; at<attributes.length && at<512; at+=2) if (attributes[at]==='pseudo') pseudo=attributes[at+1];
+        if (pseudo.startsWith('-webkit-datetime-edit-') && pseudo.endsWith('-field') && !pseudo.includes('wrapper')) {
+          if (segmentCount===state.fieldSegments.length) throw new Error('Native editor segment limit');
+          const quad=(await progress.race(session.send('DOM.getBoxModel',{backendNodeId:node.backendNodeId}))).model.border;
+          const segment=state.fieldSegments[segmentCount++];
+          segment.kind=pseudo.slice('-webkit-datetime-edit-'.length,-'-field'.length);
+          segment.x=(quad[0]+quad[2])/2-own[0]-border[0];segment.y=(quad[1]+quad[5])/2-own[1]-border[1];
+        }
+        for (const group of [node.children,node.shadowRoots]) {
+          if (!group) continue;
+          if (queued+group.length>state.fieldNodes.length) throw new Error('Native editor node limit');
+          for (const child of group) state.fieldNodes[queued++]=child;
+        }
+      }
+      if (segmentCount===0) throw new Error('Native editor has no fields');
+      state.fieldSegments.sort((left,right)=>!left.kind?1:!right.kind?-1:Math.round(left.y/4)-Math.round(right.y/4)||left.x-right.x);
+      const hasAMPM=state.fieldSegments.some(segment=>segment.kind==='ampm');
+      const hour24=parts.hour===undefined?0:Number(parts.hour);
+      if (parts.hour!==undefined && hasAMPM) parts.hour=String(hour24%12||12).padStart(2,'0');
+      if (parts.millisecond) parts.millisecond=parts.millisecond.padEnd(3,'0');
+      for (let index=0; index<segmentCount; ++index)
+        if (!(state.fieldSegments[index].kind in parts) && state.fieldSegments[index].kind!=='ampm')
+          throw new Error('Native editor layout does not match the value');
+      const previousMonth=info.inputType==='month'?Number((await element.inputValue(progress)).slice(5,7)):0;
+      await progress.wait(random(1000,2000));
+      const first=state.fieldSegments[0];
+      const clicked=await element._click(progress,{...options,position:{x:first.x,y:first.y}},false,frameVisible);
+      if (clicked!=='done') throw new Error('Native editor target changed');
+      for (let index=0; index<segmentCount; ++index) {
+        const kind=state.fieldSegments[index].kind;
+        if (kind==='ampm') await keyboard.type(progress,hour24>=12?'P':'A',{});
+        else if (info.inputType==='month' && kind==='month' && previousMonth) {
+          const difference=Number(parts.month)-previousMonth;
+          if (Math.abs(difference)>11) throw new Error('Invalid month');
+          for (let step=0; step<Math.abs(difference); ++step) await keyboard.press(progress,difference>0?'ArrowUp':'ArrowDown');
+        } else {
+          const digits=parts[kind];
+          invariant(digits.length<=6);
+          for (const digit of digits) {await keyboard.press(progress,digit);await progress.wait(Math.min(450,Math.max(40,keyGap('',digit)-hold())));}
+        }
+        const advances=kind!=='year' && kind!=='ampm' && !(info.inputType==='month' && kind==='month') &&
+          parts[kind]?.length >= (kind==='millisecond'?3:2);
+        if (index+1<segmentCount && !advances) await keyboard.press(progress,'ArrowRight');
+        await progress.wait(random(60,160));
+      }
+      if (await element.inputValue(progress)!==value) throw new Error('Native editor did not produce the requested value');
+      return 'done';
+    } finally {
+      if (target) await target.dispose();
+      for (let index=0; index<state.fieldNodes.length; ++index) state.fieldNodes[index]=undefined;
+      for (const segment of state.fieldSegments) segment.kind='';
+      state.fieldBusy=false;
+    }
+  }
+  if (info.inputType === 'number') {
+    value = value.trim();
+    if (Number.isNaN(Number(value))) throw new Error('Cannot type text into input[type=number]');
+  }
+  const ready = await focus(element, progress, options, 'fill', frameVisible);
+  if (ready !== 'done') throw new Error('Input target changed before entry');
+  const current = await fieldState(element, progress, true, frameVisible);
+  if (typeof current === 'string' || !current.focused) throw new Error('Input target lost focus');
+  if (current.length > 65536) throw new Error('Input text limit');
+  if (current.length) {
+    await keyboard.press(progress, 'ControlOrMeta+A');
+    await progress.wait(random(30, 80));
+    await keyboard.press(progress, 'Backspace');
+    await progress.wait(random(50, 150));
+    const remaining = await fieldState(element, progress, true, frameVisible);
+    if (typeof remaining === 'string' || !remaining.focused) throw new Error('Input target changed while clearing');
+    if (remaining.length > 65536) throw new Error('Input text limit');
+    if (remaining.length) {
+      await keyboard.press(progress, remaining.tag === 'input' ? 'End' : 'ControlOrMeta+End');
+      for (let index = 0; index < remaining.length; ++index) {
+        await keyboard.press(progress, 'Backspace');
+        await progress.wait(random(15, 40));
+      }
+      const cleared = await fieldState(element, progress, true, frameVisible);
+      if (typeof cleared === 'string' || !cleared.focused || cleared.length) throw new Error('Input could not be cleared by keyboard');
+    }
+  }
+  if (value) await keyboard.type(progress, value, {});
+  return 'done';
+}
+module.exports = { state, move, click, typingState, type, press, hold, wheel, focus, fill };
 
 

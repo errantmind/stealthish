@@ -16,6 +16,20 @@ pub fn prepare(driver: &Path) -> Result<()> {
     // Exact, version-checked changes at the existing driver's ownership points.
     // Do not attach a second controller to Chrome's target tree.
     const PATCHES: &[(&str, &str)] = &[
+        // Resolve and check fields through the existing driver, but focus, clear
+        // and enter text with native input. No page-visible value setter.
+        (
+            "      async _fill(progress2, value2, options, frameVisible, box) {",
+            "      async _fill(progress2, value2, options, frameVisible, box) {\n        try { return await require('./careful.cjs').fill(this, progress2, value2, options, frameVisible, box); }\n        catch (error) {\n          if (this._frame.isNonRetriableError(error)) throw error;\n          throw new NonRecoverableDOMError(String(error.message ?? error));\n        }\n      }\n      async _stealthishNativeFill(progress2, value2, options, frameVisible, box) {",
+        ),
+        (
+            "        const result2 = await this._focus(\n          progress2,\n          true\n          /* resetSelectionIfNotFocused */\n        );",
+            "        const result2 = await require('./careful.cjs').focus(this, progress2, options, 'type');",
+        ),
+        (
+            "          const result2 = await this._focus(\n            progress3,\n            true\n            /* resetSelectionIfNotFocused */\n          );",
+            "          const result2 = await require('./careful.cjs').focus(this, progress3, options, 'press');",
+        ),
         // Evaluating page data must not grant a user gesture. Keep that privilege
         // only for the exact internal setup pages already selected for main-world use.
         (
@@ -25,10 +39,12 @@ pub fn prepare(driver: &Path) -> Result<()> {
         // A stopped, restored service-worker target can restart without Chrome's
         // wait-for-debugger hold. Drop its debug attachment, not its registration.
         // The next start gets a new held target and runs normal identity setup.
+        // An update may destroy the session before our detach reply; a confirmed
+        // closed session is not an identity failure. Live-session failures remain fatal.
         // Do not use session.detach(): it resumes the stopped target first.
         (
             "        session.on(\"Inspector.targetCrashed\", () => this.destroyExecutionContext(\"Service worker restarted\"));",
-            "        session.on(\"Inspector.targetCrashed\", () => {\n          this.destroyExecutionContext(\"Service worker restarted\");\n          if (session._connection._stealthishIdentity) {\n            session._parentSession.send('Target.detachFromTarget', {sessionId: session._sessionId}).catch(() => {\n              if (!session._connection._closed) session._connection._stealthishIdentityErrors = Math.min(32, session._connection._stealthishIdentityErrors + 1);\n            });\n          }\n        });",
+            "        session.on(\"Inspector.targetCrashed\", () => {\n          this.destroyExecutionContext(\"Service worker restarted\");\n          if (session._connection._stealthishIdentity) {\n            session._parentSession.send('Target.detachFromTarget', {sessionId: session._sessionId}).catch(() => {\n              if (!session._closed && !session._connection._closed) session._connection._stealthishIdentityErrors = Math.min(32, session._connection._stealthishIdentityErrors + 1);\n            });\n          }\n        });",
         ),
         (
             "      constructor(raw, page) {\n        this._pressedModifiers = /* @__PURE__ */ new Set();",
@@ -39,8 +55,8 @@ pub fn prepare(driver: &Path) -> Result<()> {
             "      async type(progress2, text2, options) {\n        if (this._stealthishTyping) return require('./careful.cjs').type(this, progress2, text2, options);\n        const delay = options && options.delay || void 0;",
         ),
         (
-            "        await this.down(progress2, key);\n        if (options.delay)\n          await progress2.wait(options.delay);\n        await this.up(progress2, key);",
-            "        try {\n          await this.down(progress2, key);\n          await progress2.wait(options.delay ?? require('./careful.cjs').hold());\n        } finally {\n          await this.up(progress2, key);\n        }",
+            "      async press(progress2, key, options = {}) {\n        function split(keyString) {",
+            "      async press(progress2, key, options = {}) {\n        return require('./careful.cjs').press(this, progress2, key, options);\n      }\n      async _stealthishOriginalPress(progress2, key, options = {}) {\n        function split(keyString) {",
         ),
         (
             "        await this._raw.wheel(progress2, this._x, this._y, this._buttons, this._keyboard._modifiers(), deltaX, deltaY);",
