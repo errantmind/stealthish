@@ -76,14 +76,16 @@ impl Observations {
         let revision = self.revision()?;
         let before: Value = page
             .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
-            .await?;
+            .await
+            .map_err(snapshot_fault)?;
         let text = page
             .aria_snapshot(
                 AriaSnapshotOptions::default()
                     .mode(AriaSnapshotMode::Ai)
                     .boxes(boxes),
             )
-            .await?;
+            .await
+            .map_err(snapshot_fault)?;
         if text.len() > FULL_TEXT_BYTES {
             return Err(Fault("CONTENT_LIMIT"));
         }
@@ -184,10 +186,11 @@ impl Observations {
         }
         let after: Value = page
             .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
-            .await?;
+            .await
+            .map_err(snapshot_fault)?;
         if before != after || self.revision()? != revision {
             self.invalidate();
-            return Err(Fault("STALE_REFERENCE"));
+            return Err(Fault("DOCUMENT_LOADING"));
         }
         self.snapshot_revision = revision;
         self.document = Some(before);
@@ -328,6 +331,24 @@ impl Observations {
         Ok(())
     }
 }
+// These errors mean a snapshot read lost its document, not that an input reference
+// is safe to refresh. Only snapshot acquisition uses this mapping.
+fn snapshot_fault(error: playwright_rs::Error) -> Fault {
+    match &error {
+        playwright_rs::Error::ProtocolError(message)
+        | playwright_rs::Error::ServerError(message)
+            if message.contains("Execution context was destroyed")
+                || message.contains("Cannot find context")
+                || message.contains("no execution context")
+                || message.contains("Frame was detached")
+                || message.contains("Frame has been detached") =>
+        {
+            Fault("DOCUMENT_LOADING")
+        }
+        _ => error.into(),
+    }
+}
+
 const GEOMETRY: &str = "() => [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,document.documentElement.scrollWidth,document.documentElement.scrollHeight,visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop]";
 
 pub async fn readable(page: &Page) -> Result<(String, &'static str)> {

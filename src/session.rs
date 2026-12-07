@@ -1103,17 +1103,52 @@ impl Session {
                     return Err(Fault("NO_PENDING_PAUSE"));
                 }
             }
-            if !matches!(op, "screenshot" | "resume") {
-                self.observation_access(index, op == "snapshot").await?;
+            if !matches!(op, "snapshot" | "screenshot" | "resume") {
+                self.observation_access(index, false).await?;
             }
             match op {
                 "resume" => self.inspect(index, true).await?,
                 "snapshot" => {
-                    self.tabs[index]
-                        .observations
-                        .snapshot(&page, flag(p, "boxes")?, &mut self.scratch)
-                        .await?;
-                    self.observation_access(index, true).await?;
+                    let boxes = flag(p, "boxes")?;
+                    let mut attempts = 0_u8;
+                    for attempt in 1..=3_u8 {
+                        // Retry only this read. Each capture must agree with the permission
+                        // check that follows it; no input or navigation belongs in this loop.
+                        let observed = async {
+                            self.observation_access(index, true).await?;
+                            let revision = self.tabs[index].observations.revision()?;
+                            let captured = self.tabs[index]
+                                .observations
+                                .snapshot(&page, boxes, &mut self.scratch)
+                                .await;
+                            self.observation_access(index, true).await?;
+                            captured?;
+                            if self.tabs[index].observations.revision()? != revision {
+                                return Err(Fault("DOCUMENT_LOADING"));
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        match observed {
+                            Ok(()) => {
+                                attempts = attempt;
+                                break;
+                            }
+                            Err(fault) => {
+                                self.tabs[index].observations.invalidate();
+                                self.scratch.clear();
+                                if fault.0 != "DOCUMENT_LOADING" || attempt == 3 {
+                                    return Err(fault);
+                                }
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                        }
+                    }
+                    assert!(
+                        (1..=3).contains(&attempts),
+                        "snapshot must complete or return"
+                    );
+                    out["data"]["snapshotAttempts"] = json!(attempts);
                     out["truncation"] = observe::text_result(
                         &self.scratch,
                         limit,
