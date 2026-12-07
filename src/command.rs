@@ -107,7 +107,7 @@ fn start() -> Result<()> {
                 if record["schemaVersion"] != 2
                     || record["protocolVersion"] != 1
                     || record["appVersion"] != VERSION
-                    || record["driver"]["name"] != "playwright-core"
+                    || record["driver"]["name"] != crate::release::DRIVER_NAME
                     || record["driver"]["version"] != crate::release::DRIVER_VERSION
                     || record["driver"]["node"] != crate::release::NODE_VERSION
                     || record["blocker"]["id"] != STORE_ID

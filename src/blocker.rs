@@ -152,7 +152,7 @@ pub async fn verify(
         return Err(Fault("BLOCKER_UNAVAILABLE"));
     }
     let probe = context.new_page().await?;
-    let result = crate::localcheck::check(&probe).await;
+    let result = crate::localcheck::check(&probe, true).await;
     probe.close().await?;
     result?;
     Ok(json!({"id":STORE_ID,"provider":"store","version":record["version"]}))

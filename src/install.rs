@@ -108,6 +108,8 @@ pub fn ready(root: &Path, name: &str, source: &str) -> Result<bool> {
         && manifest["appVersion"] == VERSION
         && manifest["release"] == name
         && manifest["browserVersion"] == CHROME_VERSION
+        && manifest["driverName"] == crate::release::DRIVER_NAME
+        && manifest["driverVersion"] == crate::release::DRIVER_VERSION
         && (source.is_empty() || manifest["source"] == source)
         && [
             PROGRAM,
@@ -115,6 +117,7 @@ pub fn ready(root: &Path, name: &str, source: &str) -> Result<bool> {
             NODE,
             "driver/package/cli.js",
             "driver/package/lib/coreBundle.js",
+            "driver/package/lib/identity.cjs",
             if cfg!(windows) {
                 "browser/Chrome-bin/initial_preferences"
             } else {
@@ -141,7 +144,7 @@ pub fn prepare(root: &Path, name: &str, source: &str, _: &ProfileLock) -> Result
     if digest(&runtime, 128 * 1024 * 1024)?.as_str() != source {
         return Err(Fault("CHECKSUM_FAILED"));
     }
-    let manifest = json!({"nativeFormat":1,"platform":TARGET,"release":name,"appVersion":VERSION,"protocolVersion":1,"source":source,"browserVersion":CHROME_VERSION,"driverVersion":crate::release::DRIVER_VERSION});
+    let manifest = json!({"nativeFormat":1,"platform":TARGET,"release":name,"appVersion":VERSION,"protocolVersion":1,"source":source,"browserVersion":CHROME_VERSION,"driverName":crate::release::DRIVER_NAME,"driverVersion":crate::release::DRIVER_VERSION});
     atomic_file(
         &staging.path().join("manifest.json"),
         &serde_json::to_vec(&manifest)?,

@@ -8,8 +8,8 @@ use std::{
     path::PathBuf,
 };
 use stealthish::release::{
-    DRIVER_VERSION, LINUX_CHROME, LINUX_MINIMUM_GLIBC, NODE_VERSION, STORE_ID, WINDOWS_CHROME,
-    WINDOWS_RETAIL, sha256_hex,
+    DRIVER_NAME, DRIVER_VERSION, LINUX_CHROME, LINUX_MINIMUM_GLIBC, NODE_VERSION, STORE_ID,
+    WINDOWS_CHROME, WINDOWS_RETAIL, sha256_hex,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut manifest = json!({
         "schemaVersion":2, "protocolVersion":1, "appVersion":version,
-        "driver":{"name":"playwright-core", "version":DRIVER_VERSION, "node":NODE_VERSION},
+        "driver":{"name":DRIVER_NAME, "version":DRIVER_VERSION, "node":NODE_VERSION},
         "blocker":{"provider":"store", "id":STORE_ID}, "targets":{}
     });
     for (index, (target, ext, chrome)) in [

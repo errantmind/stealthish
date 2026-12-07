@@ -10,7 +10,8 @@ pub fn sha256_hex(digest: &Output<Sha256>) -> ArrayString<64> {
     text
 }
 
-pub const DRIVER_VERSION: &str = "1.64.0";
+pub const DRIVER_NAME: &str = "patchright-core";
+pub const DRIVER_VERSION: &str = "1.64.3";
 pub const NODE_VERSION: &str = "24.21.0";
 /// Minimum supported GNU libc ABI (major, minor), not the build host's version.
 pub const LINUX_MINIMUM_GLIBC: [u16; 2] = [2, 31];

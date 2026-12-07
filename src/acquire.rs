@@ -1,7 +1,7 @@
 //! Installation inputs are pinned in the executable. Never run browser installers.
 use crate::{
     data::*,
-    release::{DRIVER_VERSION, NODE_VERSION, sha256_hex},
+    release::{DRIVER_NAME, DRIVER_VERSION, NODE_VERSION, sha256_hex},
 };
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const DOWNLOAD_MAX: u64 = 600 * 1024 * 1024;
 const TAR_MAX: u64 = 1500 * 1024 * 1024;
-const DRIVER_SHA: &str = "90c8b6b19da0a1b1e9a004cd6ff3e49e82668a0856e01efcc0e2d9c2b4466bb6";
+const DRIVER_SHA: &str = "38ddd222a75764f8f876487ec8e4a41b7d390a55b2d5fa7518e5caad5274ee0b";
 
 fn download(cache: &Path, name: &str, url: &str, expected: &str) -> Result<PathBuf> {
     let target = cache.join(name);
@@ -152,11 +152,11 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
     private_dir(cache)?;
     let driver = release.join("driver");
     private_dir(&driver)?;
-    let filename = format!("playwright-core-{DRIVER_VERSION}.tgz");
+    let filename = format!("{DRIVER_NAME}-{DRIVER_VERSION}.tgz");
     let core = download(
         cache,
         &filename,
-        &format!("https://registry.npmjs.org/playwright-core/-/{filename}"),
+        &format!("https://registry.npmjs.org/{DRIVER_NAME}/-/{filename}"),
         DRIVER_SHA,
     )?;
     extract(
@@ -165,6 +165,7 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
         &driver.join("package"),
         None,
     )?;
+    crate::identity::prepare(&driver)?;
     #[cfg(target_os = "linux")]
     {
         use std::io::{Seek, SeekFrom};

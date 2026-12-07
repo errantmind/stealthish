@@ -104,6 +104,12 @@ impl Fault {
             "BLOCKER_STORE_TIMEOUT" => {
                 "Chrome did not finish installing the Store blocker before the deadline."
             }
+            "INCOMPATIBLE_DRIVER" => {
+                "The private driver does not match the reviewed release or patch layout."
+            }
+            "IDENTITY_INVALID" => {
+                "Chrome identity calibration or target initialization failed. Browsing was not accepted."
+            }
             "BROWSER_LAUNCH_POLICY" => {
                 "Setup could not confirm that the driver preserves Chrome's third-party storage isolation."
             }

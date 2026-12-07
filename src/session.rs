@@ -1246,6 +1246,7 @@ impl Session {
         out["data"]["liveTabs"] = json!(self.tabs.iter().filter(|t| t.page.is_some()).count());
         out["data"]["maxTabs"] = json!(self.tabs.len());
         out["effect"] = json!(self.effect);
+        self.browser.check_identity().await?;
         Ok(out)
     }
 }

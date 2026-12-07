@@ -12,6 +12,7 @@ mod command;
 mod config;
 mod data;
 mod framing;
+mod identity;
 mod install;
 mod localcheck;
 mod observe;

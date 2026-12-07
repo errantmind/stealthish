@@ -77,7 +77,8 @@ async fn respond(mut socket: TcpStream, token: ArrayString<32>, receipts: Arc<At
     }
 }
 
-pub async fn check(page: &Page) -> Result<()> {
+/// Use the same loopback server for identity calibration and effective filtering.
+pub async fn check(page: &Page, filtering: bool) -> Result<serde_json::Value> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let token = identifier()?;
@@ -86,19 +87,25 @@ pub async fn check(page: &Page) -> Result<()> {
     let browse = async {
         page.goto(&format!("http://127.0.0.1:{port}/{token}"), None)
             .await?;
-        let paths = [
-            format!("/allowed/{token}.js"),
-            format!("/ads/!rotator/{token}.js"),
-        ];
-        let fetched: [bool; 2] = page.evaluate(
-            "paths => Promise.all(paths.map(async path => { try { return (await fetch(path,{cache:'no-store'})).ok; } catch { return false; } }))",
-            Some(&paths),
+        let identity: serde_json::Value = page.evaluate(
+            "async () => ({userAgent:navigator.userAgent,platform:navigator.platform,clientHints:await navigator.userAgentData.getHighEntropyValues(['architecture','bitness','model','platformVersion','fullVersionList','uaFullVersion','wow64','formFactors'])})",
+            None::<&()>,
         ).await?;
-        if fetched != [true, false] {
-            return Err(Fault("BLOCKER_UNAVAILABLE"));
+        if filtering {
+            let paths = [
+                format!("/allowed/{token}.js"),
+                format!("/ads/!rotator/{token}.js"),
+            ];
+            let fetched: [bool; 2] = page.evaluate(
+                "paths => Promise.all(paths.map(async path => { try { return (await fetch(path,{cache:'no-store'})).ok; } catch { return false; } }))",
+                Some(&paths),
+            ).await?;
+            if fetched != [true, false] {
+                return Err(Fault("BLOCKER_UNAVAILABLE"));
+            }
         }
         let _ = stop.send(());
-        Ok(())
+        Ok(identity)
     };
     let serve = async {
         let mut pending = JoinSet::new();
@@ -121,9 +128,14 @@ pub async fn check(page: &Page) -> Result<()> {
         }
         Err(Fault("BLOCKER_UNAVAILABLE"))
     };
-    tokio::try_join!(browse, serve)?;
-    if receipts.load(Ordering::Acquire) != DOCUMENT | ALLOWED {
+    let (identity, ()) = tokio::try_join!(browse, serve)?;
+    let expected = if filtering {
+        DOCUMENT | ALLOWED
+    } else {
+        DOCUMENT
+    };
+    if receipts.load(Ordering::Acquire) != expected {
         return Err(Fault("BLOCKER_UNAVAILABLE"));
     }
-    Ok(())
+    Ok(identity)
 }
