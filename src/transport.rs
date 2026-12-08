@@ -94,22 +94,30 @@ pub async fn run(
                 continue;
             }
             let navigation_ms = request.params["timeoutMs"].as_u64().unwrap_or(0).min(600_000);
-            let limit = Duration::from_secs_f64(config.action_timeout).max(Duration::from_millis(navigation_ms));
+            let navigation = request.operation == "navigate" || request.operation == "search"
+                || (request.operation == "tabs" && request.params.get("url").is_some());
+            // A navigation budget does not consume the verification/result collection budget.
+            let collection = if navigation { Duration::from_secs(30) } else { Duration::ZERO };
+            let limit = Duration::from_secs_f64(config.action_timeout).max(Duration::from_millis(navigation_ms) + collection);
             session.effect = if restart {"unknown"} else {"none"};
             let operation = async {
                 if !restart {return session.execute(&request).await;}
                 session.restart(root).await?;
-                let mut result = reply(&request.id);
+                let mut result = session.status(&request.id).await?;
                 result["effect"] = serde_json::json!("applied");
+                result["warnings"] = serde_json::json!(["The browser restarted. Previous tabs, images, and references are no longer available."]);
                 Ok(result)
             };
-            let outcome = tokio::select! {
+            let (outcome, interrupted) = tokio::select! {
                 biased;
-                _ = &mut exit => Err(Fault("CANCELLED")),
+                _ = &mut exit => (Err(Fault("CANCELLED")), true),
                 other = requests.recv(), if parent_pipe => {
-                    Err(if other.is_none() {Fault("CANCELLED")} else {Fault("PIPELINED_REQUEST")})
+                    (Err(if other.is_none() {Fault("CANCELLED")} else {Fault("PIPELINED_REQUEST")}), true)
                 },
-                result = tokio::time::timeout(limit, operation) => result.unwrap_or(Err(Fault("TIMEOUT"))),
+                result = tokio::time::timeout(limit, operation) => match result {
+                    Ok(result) => (result, false),
+                    Err(_) => (Err(Fault("TIMEOUT")), true),
+                },
             };
             match outcome {
                 Ok(response) => emit(&mut output, &response)?,
@@ -117,7 +125,9 @@ pub async fn run(
                     let mut response = failed(&request.id, fault, session.effect);
                     session.failure_context(&mut response);
                     emit(&mut output, &response)?;
-                    if restart || matches!(fault.0, "CANCELLED" | "TIMEOUT" | "PIPELINED_REQUEST") {return Ok(());}
+                    // A completed driver timeout is recoverable. A dropped in-flight operation
+                    // is not: close the context so it cannot continue input after cancellation.
+                    if restart || interrupted {return Ok(());}
                 }
             }
         }

@@ -16,6 +16,12 @@ pub fn prepare(driver: &Path) -> Result<()> {
     // Exact, version-checked changes at the existing driver's ownership points.
     // Do not attach a second controller to Chrome's target tree.
     const PATCHES: &[(&str, &str)] = &[
+        // Try native wheel input before the driver's existing clipping fallback.
+        // Keep explicit scroll=none, actionability, hit testing and retry ownership.
+        (
+            "          if (scroll === \"none\")\n            return \"done\";\n          if (forceScrollOptions)",
+            "          if (scroll === \"none\")\n            return \"done\";\n          try { await require('./careful.cjs').scroll(this, progress3); }\n          catch (error) {\n            if (this._frame.isNonRetriableError(error)) throw error;\n            throw new NonRecoverableDOMError(String(error.message ?? error));\n          }\n          if (forceScrollOptions)",
+        ),
         // Resolve and check fields through the existing driver, but focus, clear
         // and enter text with native input. No page-visible value setter.
         (

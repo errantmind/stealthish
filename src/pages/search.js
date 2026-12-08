@@ -12,7 +12,8 @@
                 else if (engine.id === 'duckduckgo' && url.pathname.startsWith('/l/')) url = new URL(url.searchParams.get('uddg'));
                 else if (engine.id === 'bing' && isSearchHost(url.hostname) && url.pathname.startsWith('/ck/')) {
                     const encoded = url.searchParams.get('u') || '';
-                    url = new URL(encoded.startsWith('a1') ? atob(encoded.slice(2).replace(/-/g,'+').replace(/_/g,'/')) : encoded);
+                    const decoded = encoded.startsWith('a1') ? new TextDecoder('utf-8', {fatal:true}).decode(Uint8Array.from(atob(encoded.slice(2).replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0))) : encoded;
+                    url = new URL(decoded);
                 } else if (url.hostname === 'r.search.yahoo.com') url = new URL(decodeURIComponent(url.pathname.match(/\/RU=([^/]+)\/R[KST]=/)?.[1] || ''));
             }
             // A search provider can also host legitimate destinations (e.g. support.google.com).
@@ -41,7 +42,7 @@
             results.push({title:t,url:url.href,domain:url.hostname,snippet:s}); remaining-=cost+t.length+s.length;
         }
     }
-    if (seen.size) return { kind:'results', text:lines.join('\n\n'), results, sourceTruncated };
+    if (seen.size) return { kind:'results', text:lines.join('\n\n'), results, sourceTruncated, observedResults:seen.size };
     const phrases={kagi:['no results found',"we couldn't find any results",'no results for your search'],google:['did not match any documents','no results found for'],bing:['there are no results for','no results found for'],yahoo:['we did not find results for','no results found for'],duckduckgo:['no results found for'],brave:['no results found',"couldn't find any results"]};
     const main=document.querySelector('main,#search-results') || document.body;
     const text=main?.innerText.slice(0,100000).toLowerCase() || '';

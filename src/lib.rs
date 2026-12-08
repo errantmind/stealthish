@@ -20,6 +20,7 @@ mod ownership;
 pub mod release;
 mod session;
 mod transport;
+mod verification;
 pub use client::{BrowserMode, BrowserSession};
 pub use command::cli;
 #[cfg(windows)]

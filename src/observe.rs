@@ -351,7 +351,7 @@ fn snapshot_fault(error: playwright_rs::Error) -> Fault {
 
 const GEOMETRY: &str = "() => [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,document.documentElement.scrollWidth,document.documentElement.scrollHeight,visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop]";
 
-pub async fn readable(page: &Page) -> Result<(String, &'static str)> {
+pub async fn readable(page: &Page) -> Result<(String, &'static str, Option<&'static str>)> {
     let mut captured: Value = page
         .evaluate(include_str!("pages/extract.js"), None::<&()>)
         .await?;
@@ -365,19 +365,18 @@ pub async fn readable(page: &Page) -> Result<(String, &'static str)> {
             .with_focus(trafilatura::ExtractionFocus::FavorPrecision)
             .with_exclude_comments(true)
             .with_html_date_mode(trafilatura::HtmlDateMode::Disabled);
-        trafilatura::extract(html.as_str().unwrap_or(""), &options)
-            .ok()
-            .map(|v| v.content_text)
-            .filter(|v| !v.trim().is_empty())
+        match trafilatura::extract(html.as_str().unwrap_or(""), &options) {
+            Ok(value) if !value.content_text.trim().is_empty() => Ok(value.content_text),
+            Ok(_) => Err("no-article"),
+            Err(_) => Err("parser-failed"),
+        }
     })
     .await
     .map_err(|_| Fault("EXTRACTION_FAILED"))?;
-    if let Some(text) = parsed {
-        Ok((text, "trafilatura-rust"))
-    } else if let Value::String(text) = fallback {
-        Ok((text, "browser-filtered-text"))
-    } else {
-        Err(Fault("EXTRACTION_FAILED"))
+    match (parsed, fallback) {
+        (Ok(text), _) => Ok((text, "trafilatura-rust", None)),
+        (Err(reason), Value::String(text)) => Ok((text, "browser-filtered-text", Some(reason))),
+        _ => Err(Fault("EXTRACTION_FAILED")),
     }
 }
 

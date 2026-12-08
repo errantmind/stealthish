@@ -62,9 +62,21 @@ impl Fault {
                 "This document needs a consent decision. Return control to a person; other public pages remain available."
             }
             "VERIFICATION_PENDING" => {
-                "Verification is pending on the existing page. No request was repeated; return control to a person."
+                "Verification is loading on the existing page. Wait without sending input or repeating the request."
             }
-            "CHALLENGE_REQUIRED" => "This page requests verification. Return control to a person.",
+            "CHALLENGE_REQUIRED" => {
+                "This page requests verification. Inspect the current image before acting."
+            }
+            "VERIFICATION_EXHAUSTED" => {
+                "The verification budget is exhausted. Ask the user; do not start another attempt."
+            }
+            "VERIFICATION_FAILED" => {
+                "Verification failed or the page changed to another restriction. Ask the user; do not retry."
+            }
+            "STALE_VERIFICATION" => {
+                "This encounter is no longer active on this tab. No input was sent."
+            }
+            "UNSUPPORTED" => "This input operation is not supported. No retry was made.",
             "RATE_LIMITED" => {
                 "The site rate-limited this request. Do not repeat it. Other sites remain available."
             }
@@ -161,6 +173,12 @@ impl From<playwright_rs::Error> for Fault {
             }
             playwright_rs::Error::TargetClosed { .. } => Self("TAB_CLOSED"),
             playwright_rs::Error::LaunchFailed(_) => Self("BROWSER_START_FAILED"),
+            playwright_rs::Error::ProtocolError(ref message)
+            | playwright_rs::Error::ServerError(ref message)
+                if message.contains("UNSUPPORTED:") =>
+            {
+                Self("UNSUPPORTED")
+            }
             _ => Self("BROWSER_ERROR"),
         }
     }

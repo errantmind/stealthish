@@ -143,7 +143,7 @@ impl Browser {
                 .no_viewport(true)
                 .chromium_sandbox(true)
                 .timeout(60_000.0)
-                .accept_downloads(false)
+                .accept_downloads(true)
                 .ignore_default_args(IgnoreDefaultArgs::Array(
                     [
                         "--disable-extensions",

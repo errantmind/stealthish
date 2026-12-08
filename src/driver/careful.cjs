@@ -375,13 +375,76 @@ async function fieldState(element, progress, requireEditable, frameVisible = tru
     if (missing) return missing;
     const editable = target.isContentEditable;
     const active = target.getRootNode().activeElement;
-    const focused = active === target || (editable && active && target.contains(active));
+    const focused = active === target || (active && target.contains(active));
     const text = tag === 'input' || tag === 'textarea' ? target.value : editable ? target.textContent : '';
     const textField = tag === 'textarea' || editable || (tag === 'input' &&
       ['', 'email', 'number', 'password', 'search', 'tel', 'text', 'url'].includes(inputType));
-    return { kind: textField ? 'text' : 'native', tag, inputType, focused: !!focused,
+    const documentKeys = !textField && target.tabIndex < 0 && (!active || active === document.body || active === document.documentElement);
+    return { kind: textField ? 'text' : 'native', tag, inputType, focused: !!focused, documentKeys,
       length: text.length, caretEnd: target.selectionStart === text.length && target.selectionEnd === text.length };
   }, { requireEditable, frameVisible }));
+}
+async function wheelInto(element, progress, deadline) {
+  let stationary = 0, previousX = NaN, previousY = NaN;
+  for (let step = 0; step < 80 && performance.now() < deadline; ++step) {
+    const plan = await progress.race(element.evaluateInUtility(([injected, node]) => {
+      const target = injected.retarget(node, 'follow-label');
+      if (!target || !target.isConnected) return {done:true};
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return {done:true};
+      let area = {left:0,top:0,right:innerWidth,bottom:innerHeight}, scrollable = true;
+      // First expose the target's scroll container, then scroll inside it. A
+      // partially visible target remains subject to the driver's hit checks.
+      if (rect.right > 0 && rect.left < innerWidth && rect.bottom > 0 && rect.top < innerHeight) {
+        let parent = target.parentElement;
+        for (let depth = 0; parent && depth < 64; ++depth, parent = parent.parentElement) {
+          const style = getComputedStyle(parent), box = parent.getBoundingClientRect();
+          if (!/auto|scroll|hidden|clip/.test(style.overflowX + ' ' + style.overflowY)) continue;
+          const bounds = {left:Math.max(0,box.left),top:Math.max(0,box.top),right:Math.min(innerWidth,box.right),bottom:Math.min(innerHeight,box.bottom)};
+          if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) continue;
+          if (rect.right <= bounds.left || rect.left >= bounds.right || rect.bottom <= bounds.top || rect.top >= bounds.bottom) {
+            area = bounds;
+            scrollable = /auto|scroll/.test(style.overflowX + ' ' + style.overflowY);
+          }
+        }
+      }
+      const overlap = rect.right > area.left && rect.left < area.right && rect.bottom > area.top && rect.top < area.bottom;
+      if (overlap || !scrollable) return {done:true};
+      const width = area.right-area.left, height = area.bottom-area.top;
+      const dx = rect.right <= area.left ? rect.left-area.left : rect.left >= area.right ? rect.right-area.right : 0;
+      const dy = rect.bottom <= area.top ? rect.top-area.top : rect.top >= area.bottom ? rect.bottom-area.bottom : 0;
+      return {done:false, left:rect.left, top:rect.top, x:(area.left+area.right)/2, y:(area.top+area.bottom)/2,
+        dx:Math.max(-width*0.7,Math.min(width*0.7,dx)), dy:Math.max(-height*0.7,Math.min(height*0.7,dy))};
+    }, {}));
+    if (!plan || typeof plan !== 'object' || plan.done) return;
+    if (plan.left === previousX && plan.top === previousY) ++stationary;
+    else stationary = 0;
+    if (stationary >= 3) return;
+    previousX = plan.left; previousY = plan.top;
+    const box = await element.boundingBox(progress);
+    if (!box) return;
+    // The driver's box is in top-level coordinates; DOM geometry is frame-local.
+    await element._page.mouse.move(progress, box.x-plan.left+plan.x, box.y-plan.top+plan.y);
+    await wheel(element._page.mouse, progress, plan.dx, plan.dy);
+    await progress.wait(random(65,145));
+  }
+}
+async function scroll(element, progress) {
+  // Wheel input is best-effort within a small part of the action budget. Long
+  // documents and clipped containers keep the driver's normal visibility path.
+  const deadline = performance.now() + 5000;
+  let depth = 0, frame = element._frame;
+  for (; depth < 16 && frame.parentFrame(); ++depth) frame = frame.parentFrame();
+  if (frame.parentFrame()) return;
+  // Walk outer frames first. No recursive calls or page-script scrolling.
+  for (let level = depth; level > 0; --level) {
+    frame = element._frame;
+    for (let index = 1; index < level; ++index) frame = frame.parentFrame();
+    const handle = await frame.frameElement(progress);
+    try { await wheelInto(handle, progress, deadline); }
+    finally { await handle.dispose(); }
+  }
+  await wheelInto(element, progress, deadline);
 }
 async function focus(element, progress, options, mode, frameVisible = true) {
   invariant(mode === 'fill' || mode === 'type' || mode === 'press');
@@ -395,7 +458,7 @@ async function focus(element, progress, options, mode, frameVisible = true) {
     if (clicked !== 'done') return clicked;
     const after = await fieldState(element, progress, mode === 'fill', frameVisible);
     if (typeof after === 'string') throw new Error('Input target changed after click');
-    if (!after.focused) throw new Error('Input target did not receive focus');
+    if (!after.focused && !(mode !== 'fill' && after.documentKeys)) throw new Error('Input target did not receive focus');
     if (mode === 'type' && after.kind === 'text' && !after.caretEnd) {
       await element._page.keyboard.press(progress, after.tag === 'input' ? 'End' : 'ControlOrMeta+End');
     }
@@ -410,7 +473,7 @@ async function fill(element, progress, value, options, frameVisible, box) {
   if (typeof info === 'string') return info;
   const keyboard = element._page.keyboard;
   if (info.kind !== 'text') {
-    if (info.inputType === 'color') throw new Error('Input opens a native colour picker; native input is unsupported');
+    if (info.inputType === 'color') throw new Error('UNSUPPORTED: Input opens a native colour picker');
     value = value.trim();
     if (info.inputType === 'range') {
       const range = await progress.race(element.evaluateInUtility(([injected,node]) => {
@@ -555,6 +618,6 @@ async function fill(element, progress, value, options, frameVisible, box) {
   if (value) await keyboard.type(progress, value, {});
   return 'done';
 }
-module.exports = { state, move, click, typingState, type, press, hold, wheel, focus, fill };
+module.exports = { state, move, click, typingState, type, press, hold, wheel, scroll, focus, fill };
 
 

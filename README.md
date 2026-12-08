@@ -1,6 +1,6 @@
 # Stealthish — native browser interface
 
-A Rust executable and async Rust client for retail Chrome. One foreground backend owns one persistent profile, uses a private stock Playwright driver, and checks uBlock Origin Lite before browsing. This branch does not install Python, uv, pip, a system Node, or a patched browser. It uses ordinary browser input; when a site requires verification, hand control to a person.
+A Rust executable and async Rust client for retail Chrome. One foreground backend owns one persistent profile, uses a private Patchright driver with native human-input timing, and checks uBlock Origin Lite before browsing. Installation includes private Node; it does not require Python or a system Node installation.
 
 ## Use with Pi
 
@@ -22,13 +22,19 @@ Send one JSON line at a time and read the reply before sending the next:
 
 Other operations: `snapshot`, `interact`, `tabs`, `screenshot`, `search`, `restart`, `session_status`. Snapshots have optional boxes and opaque references. Screenshots may be cropped; ordinary visual input consumes its image ID. Extraction reads the browser-loaded page. Text and image artifacts stay under `artifacts/`. Kagi is the default of six supported search engines. A sign-in form on an otherwise public page does not itself pause browsing. Explicit `run --headed` permits manual access and blocks automated inspection and input.
 
-In the unpublished candidate, `AUTH_REQUIRED` and `CONSENT_REQUIRED` apply to the document, not every page on its host. A site denial, pending verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay when known. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. This reads the open tab without navigation or input. It cannot recover a closed tab, clear an active rate limit, submit consent, or repeat a search. A frame change invalidates earlier references and images.
+`AUTH_REQUIRED` and `CONSENT_REQUIRED` apply to the document, not every page on its host. Denial, verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. An open tab is inspected without navigation or input. If the original tab has closed, confirmation releases its remaining restriction without opening a page. An active `Retry-After` cannot be cleared this way.
+
+The alpha.4 candidate restores bounded verification encounters. An automatic check gets one passive wait of up to ten seconds. A remaining check returns `data.challenge`, its encounter ID, and a viewport image. Only `allowInput` permits input; include `verificationId` and the current `imageId`. `allowWait` permits passive waiting only. Each action consumes its image and returns another. The default encounter limit is 40 actions or 300 seconds, shared across calls and rounds. Expiry, failure, consent, sign-in and access denial do not authorize more verification input. Search continuation reads the current page without resubmitting. Frame changes invalidate earlier references and images.
+
+A completed driver timeout preserves the session. An interrupted operation whose completion is unknown closes it. Downloads are permitted. Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. `session_status` reports the selected tab, document pauses, and site restrictions, including restrictions whose original tab has closed.
+
+Off-screen clicks and field entry first use native wheel input, with a five-second allowance across enclosing frames. Long documents and clipped containers retain the driver's visibility fallback. The driver still checks the target and hit position before input. Visual dragging is not currently exposed.
 
 The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operation, &params).await`, and `close().await`. It uses the same selected native CLI and ownership lock as Pi. Use `BrowserSession::open_with_mode(&data_dir, BrowserMode::Manual)` for explicit manual access. If an operation is interrupted, close the session; do not replay uncertain input. The dev17 Python import API is not present.
 
 ## Installations and updates
 
-`ensure` downloads the pinned stock Playwright core, private Node and official Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. On Windows only, fresh setup can use Chrome's per-executable `initial_preferences`. No registry writes or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
+`ensure` downloads the pinned Patchright core, private Node and official Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. On Windows only, fresh setup can use Chrome's per-executable `initial_preferences`. No registry writes or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
 
 `status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous closed profile, settings, and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains the post-update state separately. Keep a previous Python release and its environment if you still need rollback to dev17.
 
@@ -48,4 +54,4 @@ cargo run --locked --release --features packaging --bin package-release -- \
 
 The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish. Before release, check both retail pins against [Google’s desktop security updates](https://chromereleases.googleblog.com/search/label/Stable%20updates). When Chrome or the driver changes, verify that an embedded origin cannot read the same origin’s storage under a different top-level site.
 
-See [DESIGN.md](DESIGN.md). The complete Python source, original driver adaptations, and detector runners remain available at [v0.1.0.dev17](https://github.com/errantmind/stealthish/tree/v0.1.0.dev17). Results recorded for that driver do not describe stock Playwright.
+See [DESIGN.md](DESIGN.md). The complete Python source, original driver adaptations, and detector runners remain available at [v0.1.0.dev17](https://github.com/errantmind/stealthish/tree/v0.1.0.dev17). Each measurement applies to its recorded executable and driver versions.

@@ -5,6 +5,7 @@ use crate::{
     config::Config,
     data::*,
     observe::{self, Observations, flag, number, string},
+    verification::{PendingSearch, Verification, is_pause},
 };
 use arrayvec::{ArrayString, ArrayVec};
 use playwright_rs::{GotoOptions, Page, WaitUntil, server::channel_owner::ChannelOwner};
@@ -75,6 +76,7 @@ impl Request {
                 "y",
                 "waitAfterMs",
                 "imageId",
+                "verificationId",
             ],
             "tabs" => &["tabId", "action", "url", "waitUntil", "timeoutMs"],
             "restart" => &["acknowledgeStateLoss"],
@@ -98,16 +100,7 @@ pub fn reply(id: &str) -> Value {
 }
 pub fn failed(id: &str, fault: Fault, effect: &str) -> Value {
     let mut r = reply(id);
-    let pause = matches!(
-        fault.0,
-        "VERIFICATION_PENDING"
-            | "CHALLENGE_REQUIRED"
-            | "ACCESS_DENIED"
-            | "RATE_LIMITED"
-            | "AUTH_REQUIRED"
-            | "CONSENT_REQUIRED"
-            | "MANUAL_ACCESS"
-    );
+    let pause = is_pause(fault) || fault.0 == "MANUAL_ACCESS";
     r["status"] = json!(if pause {
         "paused"
     } else if fault.0 == "CANCELLED" {
@@ -136,8 +129,13 @@ struct Tab {
     observations: Observations,
     login_form: bool,
     document_pause: Option<Fault>,
+    verification: Option<Verification>,
+    pending_search: Option<PendingSearch>,
+    observed_rule: ArrayString<96>,
+    document_ready: ArrayString<16>,
+    document_stamp: Option<([u8; 32], u64)>,
     // No raw headers or full URL: keep only the response facts needed to scope a pause.
-    network: Arc<Mutex<(u32, DocumentResponse)>>,
+    network: Arc<Mutex<(u32, DocumentResponse, ArrayVec<DocumentResponse, 12>)>>,
 }
 impl Default for Tab {
     fn default() -> Self {
@@ -148,7 +146,16 @@ impl Default for Tab {
             observations: Observations::default(),
             login_form: false,
             document_pause: None,
-            network: Arc::new(Mutex::new((0, DocumentResponse::default()))),
+            verification: None,
+            pending_search: None,
+            observed_rule: ArrayString::new(),
+            document_ready: ArrayString::new(),
+            document_stamp: None,
+            network: Arc::new(Mutex::new((
+                0,
+                DocumentResponse::default(),
+                ArrayVec::new(),
+            ))),
         }
     }
 }
@@ -159,8 +166,24 @@ struct DocumentResponse {
     request_start: [u8; 32],
     restricted_host: ArrayString<253>,
     status: u16,
+    source: &'static str,
+    route: ArrayString<256>,
+    request_id: ArrayString<128>,
     restriction: Option<Fault>,
     retry_not_before: Option<Duration>,
+}
+
+struct Responses {
+    pending: Vec<(playwright_rs::protocol::Frame, DocumentResponse)>,
+    overflow: bool,
+}
+
+struct PopupLimits {
+    recency: ArrayVec<(Page, u64), 20>,
+    selected: Option<Page>,
+    inspected: Option<Page>,
+    closing: ArrayVec<Page, 64>,
+    failed: bool,
 }
 
 struct SitePause {
@@ -183,6 +206,8 @@ pub struct Session {
     scratch: String,
     paused: ArrayVec<SitePause, 64>,
     failure_response: Option<DocumentResponse>,
+    responses: Arc<Mutex<Responses>>,
+    popup_limits: Arc<Mutex<PopupLimits>>,
     pub effect: &'static str,
 }
 
@@ -227,9 +252,21 @@ impl DocumentResponse {
             _ => None,
         };
         let mut retry_not_before = None;
+        let mut source = if restriction.is_some() {
+            "http-status"
+        } else {
+            ""
+        };
+        let mut request_id = ArrayString::new();
         for (name, value) in headers {
             let key = name.as_ref();
             let value = value.as_ref().trim();
+            if (key.eq_ignore_ascii_case("cf-ray") || key.eq_ignore_ascii_case("x-request-id"))
+                && value.len() <= 128
+                && value.bytes().all(|v| v.is_ascii_graphic())
+            {
+                request_id = ArrayString::from(value).expect("bounded request ID");
+            }
             if status == 429 {
                 if key.eq_ignore_ascii_case("retry-after")
                     && !value.is_empty()
@@ -252,12 +289,18 @@ impl DocumentResponse {
                 && value.eq_ignore_ascii_case("captcha")
             {
                 restriction = Some(Fault("CHALLENGE_REQUIRED"));
+                source = "x-amzn-waf-action:captcha";
             } else if (key.eq_ignore_ascii_case("x-amzn-waf-action")
                 || key.eq_ignore_ascii_case("cf-mitigated"))
                 && value.eq_ignore_ascii_case("challenge")
                 && !restriction.is_some_and(|f| f.0 == "CHALLENGE_REQUIRED")
             {
                 restriction = Some(Fault("VERIFICATION_PENDING"));
+                source = if key.eq_ignore_ascii_case("cf-mitigated") {
+                    "cf-mitigated:challenge"
+                } else {
+                    "x-amzn-waf-action:challenge"
+                };
             }
         }
         let restricted_host = if restriction.is_some() {
@@ -268,6 +311,14 @@ impl DocumentResponse {
         } else {
             ArrayString::new()
         };
+        let mut route = ArrayString::new();
+        if let Ok(url) = http_url(url) {
+            for ch in url.path().chars() {
+                if route.try_push(ch).is_err() {
+                    break;
+                }
+            }
+        }
         let address = document_address(url);
         Self {
             revision: 0,
@@ -275,6 +326,9 @@ impl DocumentResponse {
             request_start: address,
             restricted_host,
             status,
+            source,
+            route,
+            request_id,
             restriction,
             retry_not_before,
         }
@@ -310,6 +364,18 @@ impl Session {
             if tab.document_pause.is_some() || self.paused.iter().any(|p| p.tab_id == tab.id) {
                 result["data"]["manualPauseRecheck"] = json!(true);
             }
+            let network = tab.network.lock().expect("network diagnostics");
+            let mut events = json!([]);
+            for response in &network.2 {
+                events.as_array_mut().expect("events").push(json!({"route":response.route.as_str(), "httpStatus":response.status, "requestId":response.request_id.as_str(), "rule":response.source}));
+            }
+            result["data"]["diagnostics"] = json!({"finalRule":tab.observed_rule.as_str(), "documentReady":tab.document_ready.as_str(), "responses":events});
+            if let Some(encounter) = &tab.verification {
+                result["data"]["challenge"] = encounter.details(
+                    self.config.verification_actions,
+                    self.config.verification_timeout,
+                );
+            }
         }
         if let Some(response) = self.failure_response {
             if response.status != 0 {
@@ -338,6 +404,137 @@ impl Session {
         if prior != browser.blocker {
             atomic_file(&receipt, &serde_json::to_vec(&browser.blocker)?)?;
         }
+        let responses = Arc::new(Mutex::new(Responses {
+            pending: Vec::with_capacity(128),
+            overflow: false,
+        }));
+        let popup_limits = Arc::new(Mutex::new(PopupLimits {
+            recency: ArrayVec::new(),
+            selected: None,
+            inspected: None,
+            closing: ArrayVec::new(),
+            failed: false,
+        }));
+        if config.headless {
+            let limit = config.tab_limit;
+            let lru = config.tab_policy == "lru";
+            let limits = Arc::clone(&popup_limits);
+            browser
+                .context
+                .on_page(move |page| {
+                    let limits = Arc::clone(&limits);
+                    async move {
+                        // Client-created tabs use new_tab's reservation. Enforce popup limits
+                        // immediately, including while a navigation or input action is waiting.
+                        if page.is_closed()
+                            || page.initializer()["opener"]["guid"].as_str().is_none()
+                        {
+                            return Ok(());
+                        }
+                        let pages = page.context()?.pages();
+                        let close = {
+                            let mut limits = limits.lock().expect("popup limits");
+                            if pages
+                                .iter()
+                                .filter(|candidate| {
+                                    !candidate.is_closed()
+                                        && !limits
+                                            .closing
+                                            .iter()
+                                            .any(|p| p.guid() == candidate.guid())
+                                })
+                                .count()
+                                <= limit
+                            {
+                                return Ok(());
+                            }
+                            let oldest = if lru {
+                                limits
+                                    .recency
+                                    .iter()
+                                    .filter(|(candidate, _)| {
+                                        !candidate.is_closed()
+                                            && candidate.guid() != page.guid()
+                                            && !limits
+                                                .selected
+                                                .as_ref()
+                                                .is_some_and(|p| p.guid() == candidate.guid())
+                                            && !limits
+                                                .inspected
+                                                .as_ref()
+                                                .is_some_and(|p| p.guid() == candidate.guid())
+                                            && !limits
+                                                .closing
+                                                .iter()
+                                                .any(|p| p.guid() == candidate.guid())
+                                    })
+                                    .min_by_key(|(_, seen)| *seen)
+                                    .map(|(page, _)| page.clone())
+                            } else {
+                                None
+                            };
+                            let close = oldest.unwrap_or_else(|| page.clone());
+                            if limits.closing.try_push(close.clone()).is_err() {
+                                limits.failed = true;
+                            }
+                            close
+                        };
+                        if close.close().await.is_err() && !close.is_closed() {
+                            limits.lock().expect("popup limits").failed = true;
+                        }
+                        Ok(())
+                    }
+                })
+                .await?;
+            let queue = Arc::clone(&responses);
+            browser
+                .context
+                .on_response(move |response| {
+                    let queue = Arc::clone(&queue);
+                    async move {
+                        if let Some(parent) = response.parent()
+                            && let Some(request) =
+                                parent.as_any().downcast_ref::<playwright_rs::Request>()
+                            && request.is_navigation_request()
+                            && let Some(frame) = request
+                                .frame()
+                                .filter(|frame| frame.parent_frame().is_none())
+                        {
+                            let headers = response.initializer()["headers"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|row| {
+                                    Some((row["name"].as_str()?, row["value"].as_str()?))
+                                });
+                            let mut observed = DocumentResponse::received(
+                                response.url(),
+                                response.status(),
+                                headers,
+                            );
+                            if observed.status >= 400 {
+                                let mut prior = request.redirected_from();
+                                for _ in 0..20 {
+                                    let Some(request) = prior.take() else { break };
+                                    prior = request.redirected_from();
+                                    if prior.is_none() {
+                                        observed.request_start = document_address(request.url());
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut queue = queue.lock().expect("response queue");
+                            if queue.pending.len() == 128 {
+                                queue.overflow = true;
+                            } else {
+                                queue.pending.push((frame, observed));
+                            }
+                        }
+                        Ok(())
+                    }
+                })
+                .await?;
+        }
         let mut s = Self {
             tabs: (0..config.tab_limit).map(|_| Tab::default()).collect(),
             browser,
@@ -352,6 +549,8 @@ impl Session {
             scratch: String::with_capacity(FULL_TEXT_BYTES),
             paused: ArrayVec::new(),
             failure_response: None,
+            responses,
+            popup_limits,
             effect: "none",
         };
         if s.config.headless {
@@ -359,7 +558,69 @@ impl Session {
         }
         Ok(s)
     }
+    fn drain_responses(&mut self) -> Result<()> {
+        let mut responses = self.responses.lock().expect("response queue");
+        if responses.overflow {
+            return Err(Fault("RESPONSE_LIMIT"));
+        }
+        // Context events arrive before a new popup is synchronized into the tab table.
+        // Match the frame, not its URL, so two tabs on one URL cannot exchange responses.
+        responses.pending.retain(|(frame, response)| {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| {
+                tab.page.as_ref().is_some_and(|page| {
+                    frame
+                        .page()
+                        .is_some_and(|owner| owner.guid() == page.guid())
+                })
+            }) {
+                let mut network = tab.network.lock().expect("tab network");
+                network.1.record(*response);
+                if network.2.is_full() {
+                    network.2.remove(0);
+                }
+                network.2.push(*response);
+                false
+            } else {
+                !frame.is_detached() && frame.page().is_none_or(|page| !page.is_closed())
+            }
+        });
+        Ok(())
+    }
+    fn update_popup_limits(&self) {
+        let mut limits = self.popup_limits.lock().expect("popup limits");
+        limits.recency.clear();
+        for tab in &self.tabs {
+            if let Some(page) = &tab.page {
+                assert!(
+                    !limits.recency.is_full(),
+                    "configured tab limit fits the event table"
+                );
+                limits.recency.push((page.clone(), tab.seen));
+            }
+        }
+        limits.selected = self.tabs[self.active].page.clone();
+        limits.inspected = self
+            .inspected
+            .and_then(|index| self.tabs[index].page.clone());
+    }
     async fn sync_tabs(&mut self) -> Result<()> {
+        {
+            let limits = self.popup_limits.lock().expect("popup limits");
+            if limits.failed {
+                return Err(Fault("TAB_LIMIT"));
+            }
+            for tab in &self.tabs {
+                if tab
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| limits.closing.iter().any(|p| p.guid() == page.guid()))
+                {
+                    self.evicted
+                        .try_push(tab.id)
+                        .map_err(|_| Fault("TAB_LIMIT"))?;
+                }
+            }
+        }
         let mut pages = self.browser.context.pages();
         // This binding includes closed handles in pages(). Limit total churn,
         // but count only live tabs for the user's limit and last-tab behavior.
@@ -422,8 +683,13 @@ impl Session {
             tab.seen = u64::from(self.tick);
             tab.login_form = false;
             tab.document_pause = None;
+            tab.verification = None;
+            tab.pending_search = None;
+            tab.observed_rule.clear();
+            tab.document_ready.clear();
+            tab.document_stamp = None;
             *tab.network.lock().expect("tab network state") =
-                (generation, DocumentResponse::default());
+                (generation, DocumentResponse::default(), ArrayVec::new());
             // A late callback from a closed page must not invalidate a reused tab slot.
             let revisions = Arc::clone(&tab.observations.frame_revision);
             *revisions.lock().expect("frame revision") = u64::from(generation) << 32;
@@ -437,44 +703,6 @@ impl Session {
             page.on_framenavigated(frame_changed.clone()).await?;
             page.on_frameattached(frame_changed.clone()).await?;
             page.on_framedetached(frame_changed).await?;
-            let state = tab.network.clone();
-            page.on_response(move |response| {
-                let state = state.clone();
-                async move {
-                    // A subresource status is never the status of the document.
-                    if let Some(parent) = response.parent()
-                        && let Some(req) = parent.as_any().downcast_ref::<playwright_rs::Request>()
-                        && req.is_navigation_request()
-                        && req.frame().is_some_and(|f| f.parent_frame().is_none())
-                    {
-                        let headers = response.initializer()["headers"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|r| Some((r["name"].as_str()?, r["value"].as_str()?)));
-                        let mut response =
-                            DocumentResponse::received(response.url(), response.status(), headers);
-                        if response.status >= 400 {
-                            // Attribute a rejected redirect to the initiating request, without retaining its URL.
-                            let mut prior = req.redirected_from();
-                            for _ in 0..20 {
-                                let Some(request) = prior.take() else { break };
-                                prior = request.redirected_from();
-                                if prior.is_none() {
-                                    response.request_start = document_address(request.url());
-                                    break;
-                                }
-                            }
-                        }
-                        let mut slot = state.lock().expect("tab network state");
-                        if slot.0 == generation {
-                            slot.1.record(response);
-                        }
-                    }
-                    Ok(())
-                }
-            })
-            .await?;
             tab.page = Some(page);
             self.active = index;
         }
@@ -488,6 +716,13 @@ impl Session {
         {
             self.active = i;
         }
+        self.drain_responses()?;
+        self.popup_limits
+            .lock()
+            .expect("popup limits")
+            .closing
+            .retain(|page| !page.is_closed());
+        self.update_popup_limits();
         Ok(())
     }
     fn selected(&self, p: &Value) -> Result<usize> {
@@ -508,6 +743,7 @@ impl Session {
         self.tick = self.tick.checked_add(1).ok_or(Fault("SESSION_LIMIT"))?;
         self.active = i;
         self.tabs[i].seen = u64::from(self.tick);
+        self.update_popup_limits();
         Ok(())
     }
     fn site_pause(&self, url: &url::Url) -> Option<usize> {
@@ -558,7 +794,64 @@ impl Session {
         pause.fault
     }
     async fn inspect(&mut self, i: usize, handback: bool) -> Result<()> {
+        // One passive allowance per encounter, not per tool call. Never replay an action.
+        for _ in 0..=40 {
+            let result = self.read_state(i, handback).await;
+            let fault = match result {
+                Ok(()) => {
+                    if let Some(encounter) = &mut self.tabs[i].verification {
+                        encounter.fault = None;
+                    }
+                    return Ok(());
+                }
+                Err(fault)
+                    if matches!(fault.0, "DOCUMENT_LOADING" | "HANDOFF_NOT_READY")
+                        && self.tabs[i].verification.is_some() =>
+                {
+                    self.tabs[i].observed_rule =
+                        ArrayString::from("document-loading").expect("bounded rule");
+                    self.tabs[i].document_ready =
+                        ArrayString::from("loading").expect("bounded readiness");
+                    Fault("VERIFICATION_PENDING")
+                }
+                Err(fault) => fault,
+            };
+            if !matches!(fault.0, "VERIFICATION_PENDING" | "CHALLENGE_REQUIRED") {
+                if is_pause(fault) {
+                    if let Some(encounter) = &mut self.tabs[i].verification {
+                        encounter.failed = true;
+                        encounter.fault = Some(fault);
+                    }
+                }
+                return Err(fault);
+            }
+            let tab = &mut self.tabs[i];
+            if tab.verification.is_none() {
+                tab.verification = Some(Verification::new(fault, tab.observed_rule.as_str())?);
+            }
+            let encounter = tab.verification.as_mut().expect("encounter created");
+            encounter.fault = Some(fault);
+            if encounter.failed {
+                return Err(Fault("VERIFICATION_FAILED"));
+            }
+            if encounter.exhausted(
+                self.config.verification_actions,
+                self.config.verification_timeout,
+            ) {
+                return Err(Fault("VERIFICATION_EXHAUSTED"));
+            }
+            if fault.0 != "VERIFICATION_PENDING"
+                || encounter.started.elapsed() >= Duration::from_secs(10)
+            {
+                return Err(fault);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(Fault("VERIFICATION_PENDING"))
+    }
+    async fn read_state(&mut self, i: usize, handback: bool) -> Result<()> {
         self.inspected = Some(i);
+        self.update_popup_limits();
         self.failure_response = None;
         self.tabs[i].login_form = false;
         self.tabs[i].document_pause = None;
@@ -570,6 +863,12 @@ impl Session {
         let (url, saved, state, response) = loop {
             let current_url = page.url();
             if current_url == "about:blank" {
+                if let Some(saved) = self.paused.iter().position(|pause| pause.tab_id == tab_id) {
+                    return Err(self.held_site(saved));
+                }
+                if self.tabs[i].verification.is_some() {
+                    return Err(Fault("DOCUMENT_LOADING"));
+                }
                 return if handback {
                     Err(Fault("HANDOFF_NOT_READY"))
                 } else {
@@ -577,10 +876,17 @@ impl Session {
                 };
             }
             let url = http_url(&current_url).map_err(|_| Fault("PROTECTED_PAGE"))?;
-            let saved = self.site_pause(&url);
+            let saved = self.site_pause(&url).or_else(|| {
+                self.paused.iter().position(|pause| {
+                    pause.tab_id == tab_id
+                        && matches!(pause.fault.0, "CHALLENGE_REQUIRED" | "VERIFICATION_PENDING")
+                })
+            });
             if let Some(index) = saved {
                 let pause = &self.paused[index];
-                if !handback
+                let verification =
+                    matches!(pause.fault.0, "CHALLENGE_REQUIRED" | "VERIFICATION_PENDING");
+                if (!handback && !verification)
                     || pause.tab_id != tab_id
                     || pause.response.retry_after_s().unwrap_or(0) > 0
                 {
@@ -594,6 +900,7 @@ impl Session {
                 .await
             {
                 Ok(state) if current_url == page.url() => {
+                    self.drain_responses()?;
                     let response = self.tabs[i].response_for(&current_url);
                     if state["ready"] == true
                         || state["rule"] != ""
@@ -620,11 +927,26 @@ impl Session {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         };
+        self.tabs[i].document_stamp = state["documentOrigin"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|origin| (document_address(url.as_str()), origin.to_bits()));
         self.tabs[i].login_form = state["form"] == true;
+        let reason = if state["rule"] == "" && response.restriction.is_some() {
+            response.source
+        } else {
+            state["reason"].as_str().unwrap_or("")
+        };
+        self.tabs[i].observed_rule =
+            ArrayString::from(reason).map_err(|_| Fault("INVALID_OBSERVATION"))?;
+        self.tabs[i].document_ready =
+            ArrayString::from(state["documentReady"].as_str().unwrap_or(""))
+                .map_err(|_| Fault("INVALID_OBSERVATION"))?;
         self.failure_response = Some(response);
         let code = match (response.restriction.map(|f| f.0), state["rule"].as_str()) {
             (Some("RATE_LIMITED"), _) => Some("RATE_LIMITED"),
             (_, Some("ACCESS_DENIED")) => Some("ACCESS_DENIED"),
+            (_, Some("VERIFICATION_FAILED")) => Some("VERIFICATION_FAILED"),
             (Some("CHALLENGE_REQUIRED"), _) | (_, Some("CHALLENGE_REQUIRED")) => {
                 Some("CHALLENGE_REQUIRED")
             }
@@ -639,7 +961,7 @@ impl Session {
             _ => return Err(Fault("INVALID_OBSERVATION")),
         };
         let document_only = matches!(code, Some("AUTH_REQUIRED" | "CONSENT_REQUIRED"));
-        if handback && (code.is_none() || document_only) {
+        if (handback || saved.is_some()) && (code.is_none() || document_only) {
             if state["ready"] != true {
                 return Err(Fault("HANDOFF_NOT_READY"));
             }
@@ -668,11 +990,7 @@ impl Session {
     }
     async fn observation_access(&mut self, index: usize, allow_document_pause: bool) -> Result<()> {
         match self.inspect(index, false).await {
-            Err(f)
-                if allow_document_pause && matches!(f.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") =>
-            {
-                Ok(())
-            }
+            Err(f) if allow_document_pause && is_pause(f) => Ok(()),
             checked => checked,
         }
     }
@@ -735,7 +1053,278 @@ impl Session {
         self.sync_tabs().await?;
         Ok(self.active)
     }
+    async fn collect_search(
+        &mut self,
+        index: usize,
+        pending: PendingSearch,
+        out: &mut Value,
+    ) -> Result<()> {
+        let page = self.page(index)?;
+        let args = json!({"engine":self.engines[pending.engine], "limit":pending.limit});
+        self.inspect(index, false).await?;
+        let mut document = self.tabs[index].document_stamp;
+        let mut search: Value = page
+            .evaluate(include_str!("pages/search.js"), Some(&args))
+            .await?;
+        // Wait for result readiness, not another request. The outer action deadline still applies.
+        for _ in 0..60_u8 {
+            if search["kind"] != "fallback" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            self.inspect(index, false).await?;
+            document = self.tabs[index].document_stamp;
+            search = page
+                .evaluate(include_str!("pages/search.js"), Some(&args))
+                .await?;
+        }
+        self.inspect(index, false).await?;
+        let (text, method, fallback_reason) = if matches!(
+            search["kind"].as_str(),
+            Some("redirect" | "fallback")
+        ) {
+            let warning = if search["kind"] == "redirect" {
+                "The search redirected away from the engine. No fallback engine was used."
+            } else {
+                "Result markup was not identified. Readable content follows; no second search was sent."
+            };
+            out["warnings"]
+                .as_array_mut()
+                .expect("warnings")
+                .push(json!(warning));
+            observe::readable(&page).await?
+        } else {
+            let Value::String(text) = search["text"].take() else {
+                return Err(Fault("INVALID_OBSERVATION"));
+            };
+            (text, "engine-dom", None)
+        };
+        self.inspect(index, false).await?;
+        if document != self.tabs[index].document_stamp {
+            return Err(Fault("DOCUMENT_LOADING"));
+        }
+        let source_truncated = search["sourceTruncated"] == true;
+        if source_truncated {
+            out["warnings"]
+                .as_array_mut()
+                .expect("warnings")
+                .push(json!(
+                    "The result count or a result field exceeded its collection limit."
+                ));
+        }
+        let data = &mut out["data"];
+        data["engine"] = json!(args["engine"]["id"]);
+        data["kind"] = search["kind"].take();
+        data["results"] = search
+            .get_mut("results")
+            .map(Value::take)
+            .unwrap_or_else(|| json!([]));
+        data["method"] = json!(method);
+        if let Some(reason) = fallback_reason {
+            data["fallbackReason"] = json!(reason);
+        }
+        if let Some(observed) = search["observedResults"].as_u64() {
+            data["observedResults"] = json!(observed);
+        }
+        let options = json!({"saveOnTruncation":pending.save_on_truncation, "saveArtifact":source_truncated && pending.save_on_truncation});
+        out["truncation"] =
+            observe::text_result(&text, pending.limit, &options, &mut self.artifacts, data)?;
+        out["truncation"]["sourceTruncated"] = json!(source_truncated);
+        if source_truncated {
+            out["truncation"]["truncated"] = json!(true);
+        }
+        Ok(())
+    }
     pub async fn execute(&mut self, r: &Request) -> Result<Value> {
+        // Execute the user's action exactly once. Only observations can be continued below.
+        let result = self.perform(r).await;
+        let mut out = match result {
+            Ok(out) => out,
+            Err(fault) if is_pause(fault) => failed(&r.id, fault, self.effect),
+            Err(fault) => return Err(fault),
+        };
+        if !self.config.headless {
+            return Ok(out);
+        }
+        if let Some(index) = self.inspected {
+            // Only result collection may continue when its page changes during capture.
+            for observation in 0..3_u8 {
+                if out["status"] == "ok"
+                    && (matches!(r.operation.as_str(), "snapshot" | "screenshot")
+                        || r.params.get("verificationId").is_some())
+                {
+                    let pause = self.tabs[index].document_pause.or_else(|| {
+                        self.paused
+                            .iter()
+                            .find(|p| p.tab_id == self.tabs[index].id)
+                            .map(|p| p.fault)
+                    });
+                    if let Some(fault) = pause {
+                        out["status"] = json!("paused");
+                        out["code"] = json!(fault.0);
+                        out["data"]["message"] = json!(fault.message());
+                        out["data"]["pauseScope"] =
+                            json!(if matches!(fault.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") {
+                                "document"
+                            } else {
+                                "site"
+                            });
+                    }
+                }
+                if out["status"] == "paused" {
+                    self.failure_context(&mut out);
+                }
+                if out["status"] == "paused" && out["data"]["image"].is_null() {
+                    match self.checked_image(index, &json!({}), true).await {
+                        Ok(image) => out["data"]["image"] = image,
+                        Err(error) => out["warnings"]
+                            .as_array_mut()
+                            .expect("warnings")
+                            .push(json!(error.message())),
+                    }
+                }
+                if self.tabs[index]
+                    .verification
+                    .as_ref()
+                    .is_some_and(|e| e.fault.is_none())
+                {
+                    out["status"] = json!("ok");
+                    out["code"] = json!("OK");
+                    for key in ["message", "pauseScope", "manualPauseRecheck"] {
+                        out["data"].as_object_mut().expect("data").remove(key);
+                    }
+                    if let Some(search) = self.tabs[index].pending_search {
+                        match self.collect_search(index, search, &mut out).await {
+                            Ok(()) => self.tabs[index].pending_search = None,
+                            Err(fault) if is_pause(fault) => {
+                                out = failed(&r.id, fault, self.effect);
+                                match self.checked_image(index, &json!({}), true).await {
+                                    Ok(image) => out["data"]["image"] = image,
+                                    Err(error) => out["warnings"]
+                                        .as_array_mut()
+                                        .expect("warnings")
+                                        .push(json!(error.message())),
+                                }
+                                if self.tabs[index]
+                                    .verification
+                                    .as_ref()
+                                    .is_some_and(|e| e.fault.is_none())
+                                {
+                                    if observation < 2 {
+                                        continue;
+                                    }
+                                    return Err(Fault("DOCUMENT_LOADING"));
+                                }
+                            }
+                            Err(fault) => return Err(fault),
+                        }
+                    }
+                    if out["status"] == "ok" {
+                        if let Some(encounter) = self.tabs[index].verification.take() {
+                            out["data"]["challenge"] = encounter.details(
+                                self.config.verification_actions,
+                                self.config.verification_timeout,
+                            );
+                        }
+                        // Verification completion is an observation, never another navigation.
+                        out["data"]["tabId"] = json!(self.tabs[index].id.as_str());
+                        out["data"]["tab"] = self.metadata(index).await?;
+                        out["data"]["liveTabs"] =
+                            json!(self.tabs.iter().filter(|t| t.page.is_some()).count());
+                        out["data"]["maxTabs"] = json!(self.tabs.len());
+                        out["data"]["selectedTab"] = json!(self.tabs[self.active].id.as_str());
+                        if r.operation == "navigate" {
+                            out["data"]["url"] = out["data"]["tab"]["url"].clone();
+                        }
+                    }
+                }
+                if out["status"] == "paused" {
+                    // Capture and result collection can observe a later restriction. Report
+                    // that cause instead of retaining the challenge that first paused us.
+                    if let Some(fault) = self.tabs[index].document_pause.or_else(|| {
+                        self.paused
+                            .iter()
+                            .find(|pause| pause.tab_id == self.tabs[index].id)
+                            .map(|pause| pause.fault)
+                    }) {
+                        out["code"] = json!(fault.0);
+                        out["data"]["message"] = json!(fault.message());
+                        out["data"]["pauseScope"] =
+                            json!(if matches!(fault.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") {
+                                "document"
+                            } else {
+                                "site"
+                            });
+                    }
+                    self.failure_context(&mut out);
+                    // Never grant input without a current image or after a terminal restriction.
+                    if let Some(encounter) = &self.tabs[index].verification {
+                        let fault = if encounter.failed {
+                            Some(Fault("VERIFICATION_FAILED"))
+                        } else if encounter.exhausted(
+                            self.config.verification_actions,
+                            self.config.verification_timeout,
+                        ) {
+                            Some(Fault("VERIFICATION_EXHAUSTED"))
+                        } else {
+                            encounter.fault
+                        };
+                        if let Some(fault) = fault {
+                            // A denial, rate limit or required sign-in retains its own cause.
+                            if matches!(
+                                out["code"].as_str(),
+                                Some(
+                                    "CHALLENGE_REQUIRED"
+                                        | "VERIFICATION_PENDING"
+                                        | "VERIFICATION_EXHAUSTED"
+                                )
+                            ) {
+                                out["code"] = json!(fault.0);
+                                out["data"]["message"] = json!(fault.message());
+                            }
+                        }
+                    }
+                    if out["data"]["image"]["imageId"].as_str().is_none() {
+                        if let Some(challenge) = out["data"].get_mut("challenge") {
+                            challenge["allowInput"] = json!(false);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Ok(out)
+    }
+    pub async fn status(&mut self, id: &str) -> Result<Value> {
+        let mut out = reply(id);
+        out["data"] = json!({"running":!self.browser.context.is_closed(),"mode":if self.config.headless{"headless"}else{"headed"},"release":self.config.release,"appVersion":VERSION,"actionTimeoutMs":(self.config.action_timeout*1000.0) as u64,"capabilities":{"piAdapter":1,"visualInput":1,"manualMode":true,"boxes":true,"visualVerification":1,"manualPauseRecheck":true,"searchEngines":["kagi","google","bing","yahoo","duckduckgo","brave"],"tabPolicy":["strict","lru"]},"blocker":self.browser.blocker});
+        if self.config.headless {
+            self.sync_tabs().await?;
+            out["data"]["selectedTab"] = json!(self.tabs[self.active].id.as_str());
+            out["data"]["pausedTabs"] = json!([]);
+            out["data"]["sitePauses"] = json!([]);
+            for pause in &self.paused {
+                out["data"]["sitePauses"].as_array_mut().expect("site pauses").push(json!({
+                        "tabId":pause.tab_id.as_str(), "host":pause.response.restricted_host.as_str(), "code":pause.fault.0,
+                        "tabOpen":self.tabs.iter().any(|tab|tab.id == pause.tab_id && tab.page.as_ref().is_some_and(|p| !p.is_closed())),
+                        "retryAfterSeconds":pause.response.retry_after_s()
+                    }));
+            }
+            for (i, tab) in self.tabs.iter().enumerate() {
+                if tab.page.is_some() {
+                    let data = self.metadata(i).await?;
+                    if data["paused"] == true {
+                        out["data"]["pausedTabs"]
+                            .as_array_mut()
+                            .expect("paused tabs")
+                            .push(data);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+    async fn perform(&mut self, r: &Request) -> Result<Value> {
         self.effect = "none";
         self.inspected = None;
         self.failure_response = None;
@@ -745,8 +1334,7 @@ impl Session {
         let mut out = reply(&r.id);
         let op = r.operation.as_str();
         if op == "session_status" {
-            out["data"] = json!({"running":!self.browser.context.is_closed(),"mode":if self.config.headless{"headless"}else{"headed"},"release":self.config.release,"appVersion":VERSION,"actionTimeoutMs":(self.config.action_timeout*1000.0) as u64,"capabilities":{"piAdapter":1,"visualInput":1,"manualMode":true,"boxes":true,"visualVerification":0,"manualPauseRecheck":true,"searchEngines":["kagi","google","bing","yahoo","duckduckgo","brave"],"tabPolicy":["strict","lru"]},"blocker":self.browser.blocker});
-            return Ok(out);
+            return self.status(&r.id).await;
         }
         if op == "close" {
             return Ok(out);
@@ -783,6 +1371,28 @@ impl Session {
         // Explicit handback examines an existing tab. Never create, evict or select a tab for it.
         if op != "resume" {
             self.sync_tabs().await?;
+        }
+        if op == "resume" && flag(p, "confirmed")? {
+            let id = string(p, "tabId", 64)?;
+            if !self.tabs.iter().any(|tab| {
+                tab.id.as_str() == id && tab.page.as_ref().is_some_and(|page| !page.is_closed())
+            }) {
+                if let Some(held) = self
+                    .paused
+                    .iter()
+                    .position(|pause| pause.tab_id.as_str() == id)
+                {
+                    if self.paused[held].response.retry_after_s().unwrap_or(0) > 0 {
+                        return Err(self.held_site(held));
+                    }
+                    self.paused.swap_remove(held);
+                    out["data"] = json!({"releasedClosedTab":id});
+                    out["warnings"] = json!([
+                        "The user released a restriction whose tab was closed. No page was opened or request repeated."
+                    ]);
+                    return Ok(out);
+                }
+            }
         }
         let mut index = self.selected(p)?;
         let limit = number(p, "maxChars", self.config.text_limit as u64, 1, 100000)? as usize;
@@ -901,6 +1511,12 @@ impl Session {
             self.touch(index)?;
             let page = self.page(index)?;
             self.tabs[index].observations.invalidate();
+            self.tabs[index].pending_search = engine.map(|engine| PendingSearch {
+                engine,
+                limit,
+                save_on_truncation: flag(p, "saveOnTruncation").unwrap_or(false),
+            });
+            self.tabs[index].verification = None;
             let revision = self.tabs[index]
                 .network
                 .lock()
@@ -921,6 +1537,7 @@ impl Session {
                 "reload" => page.reload(options).await,
                 _ => unreachable!(),
             };
+            self.drain_responses()?;
             let response = match navigation {
                 Ok(response) => response,
                 Err(
@@ -988,57 +1605,9 @@ impl Session {
                     .record(observed);
             }
             self.inspect(index, false).await?;
-            if let Some(engine_index) = engine {
-                let args = json!({"engine": self.engines[engine_index], "limit": limit});
-                let mut search: Value = page
-                    .evaluate(include_str!("pages/search.js"), Some(&args))
-                    .await?;
-                for _ in 0..10 {
-                    if search["kind"] != "fallback" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    self.inspect(index, false).await?;
-                    search = page
-                        .evaluate(include_str!("pages/search.js"), Some(&args))
-                        .await?;
-                }
-                self.inspect(index, false).await?;
-                let (text, method) = if matches!(
-                    search["kind"].as_str(),
-                    Some("redirect" | "fallback")
-                ) {
-                    let warning = if search["kind"] == "redirect" {
-                        "The search redirected away from the engine. No fallback engine was used."
-                    } else {
-                        "Result markup was not identified. Readable content follows; no second search was sent."
-                    };
-                    out["warnings"] = json!([warning]);
-                    observe::readable(&page).await?
-                } else {
-                    let Value::String(text) = search["text"].take() else {
-                        return Err(Fault("INVALID_OBSERVATION"));
-                    };
-                    (text, "engine-dom")
-                };
-                if search["sourceTruncated"] == true {
-                    out["warnings"]
-                        .as_array_mut()
-                        .expect("warning list")
-                        .push(json!(
-                            "The search result count or a result field exceeded its collection limit."
-                        ));
-                }
-                let data = &mut out["data"];
-                data["engine"] = json!(args["engine"]["id"]);
-                data["kind"] = search["kind"].take();
-                data["results"] = search
-                    .get_mut("results")
-                    .map(Value::take)
-                    .unwrap_or_else(|| json!([]));
-                data["method"] = json!(method);
-                out["truncation"] =
-                    observe::text_result(&text, limit, p, &mut self.artifacts, data)?;
+            if let Some(search) = self.tabs[index].pending_search {
+                self.collect_search(index, search, &mut out).await?;
+                self.tabs[index].pending_search = None;
             }
         } else if op == "tabs" {
             match action {
@@ -1103,9 +1672,39 @@ impl Session {
                     return Err(Fault("NO_PENDING_PAUSE"));
                 }
             }
-            if !matches!(op, "snapshot" | "screenshot" | "resume") {
+            let verifying = op == "interact" && p.get("verificationId").is_some();
+            if verifying {
+                let id = string(p, "verificationId", 64)?;
+                if self.tabs[index]
+                    .verification
+                    .as_ref()
+                    .is_none_or(|e| e.id.as_str() != id)
+                {
+                    return Err(Fault("STALE_VERIFICATION"));
+                }
+                match self.inspect(index, false).await {
+                    Ok(()) => {
+                        out["data"]["tabId"] = json!(self.tabs[index].id.as_str());
+                        return Ok(out);
+                    }
+                    Err(fault)
+                        if fault.0 == "CHALLENGE_REQUIRED"
+                            || (fault.0 == "VERIFICATION_PENDING" && action == "wait") =>
+                    {
+                        ()
+                    }
+                    Err(fault) => return Err(fault),
+                }
+                if action != "wait" && p.get("imageId").is_none() {
+                    return Err(Fault("STALE_IMAGE"));
+                }
+            } else if !matches!(op, "snapshot" | "screenshot" | "resume") {
                 self.observation_access(index, false).await?;
             }
+            // Reading an explicit inactive tab updates recency without changing selection.
+            self.tick = self.tick.checked_add(1).ok_or(Fault("SESSION_LIMIT"))?;
+            self.tabs[index].seen = u64::from(self.tick);
+            self.update_popup_limits();
             match op {
                 "resume" => self.inspect(index, true).await?,
                 "snapshot" => {
@@ -1158,8 +1757,18 @@ impl Session {
                     )?;
                 }
                 "extract" => {
-                    let (text, method) = observe::readable(&page).await?;
+                    let document = self.tabs[index].document_stamp;
+                    let (text, method, fallback_reason) = observe::readable(&page).await?;
+                    let html = if flag(p, "includeHtml")? {
+                        let html:Option<String>=page.evaluate("() => {const h=document.documentElement.outerHTML;return h.length<=2000000?'<!doctype html>\\n'+h:null;}",None::<&()>).await?;
+                        Some(html.ok_or(Fault("CONTENT_LIMIT"))?)
+                    } else {
+                        None
+                    };
                     self.inspect(index, false).await?;
+                    if document != self.tabs[index].document_stamp {
+                        return Err(Fault("DOCUMENT_LOADING"));
+                    }
                     out["truncation"] = observe::text_result(
                         &text,
                         limit,
@@ -1168,9 +1777,16 @@ impl Session {
                         &mut out["data"],
                     )?;
                     out["data"]["method"] = json!(method);
-                    if flag(p, "includeHtml")? {
-                        let html:Option<String>=page.evaluate("() => {const h=document.documentElement.outerHTML;return h.length<=2000000?'<!doctype html>\\n'+h:null;}",None::<&()>).await?;
-                        let html = html.ok_or(Fault("CONTENT_LIMIT"))?;
+                    if let Some(reason) = fallback_reason {
+                        out["data"]["fallbackReason"] = json!(reason);
+                        out["warnings"]
+                            .as_array_mut()
+                            .expect("warnings")
+                            .push(json!(
+                                "Article extraction used filtered page text; see fallbackReason."
+                            ));
+                    }
+                    if let Some(html) = html {
                         out["data"]["htmlArtifact"] =
                             self.artifacts.save(html.as_bytes(), "html")?;
                     }
@@ -1209,6 +1825,14 @@ impl Session {
                         None
                     };
                     obs.invalidate();
+                    if verifying && action != "wait" {
+                        let encounter = self.tabs[index]
+                            .verification
+                            .as_mut()
+                            .expect("verified encounter");
+                        encounter.actions =
+                            encounter.actions.checked_add(1).expect("bounded actions");
+                    }
                     self.effect = "unknown";
                     match (action, locator, point) {
                         ("click", Some(loc), _) => loc.click(None).await?,
@@ -1244,9 +1868,12 @@ impl Session {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     self.touch(index)?;
                     self.sync_tabs().await?;
-                    index = self.active;
+                    if !verifying {
+                        index = self.active;
+                    }
                     if visual || action == "wait" {
-                        out["data"]["image"] = self.checked_image(index, &json!({}), false).await?;
+                        out["data"]["image"] =
+                            self.checked_image(index, &json!({}), verifying).await?;
                     } else {
                         self.inspect(index, false).await?;
                     }

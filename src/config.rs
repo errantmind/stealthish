@@ -18,7 +18,7 @@ pub struct Config {
     pub search_engine: String,
     pub headless: bool,
     pub tab_policy: String,
-    // Retained for reversible upgrades. Interactive verification is manual.
+    // One encounter keeps these limits across all tool calls and challenge rounds.
     pub verification_actions: u32,
     pub verification_timeout: f64,
 }
@@ -63,7 +63,14 @@ impl Config {
         {
             return Err(Fault("INVALID_CONFIG"));
         }
-        for seconds in [config.navigation_timeout, config.action_timeout] {
+        if !(1..=200).contains(&config.verification_actions) {
+            return Err(Fault("INVALID_CONFIG"));
+        }
+        for seconds in [
+            config.navigation_timeout,
+            config.action_timeout,
+            config.verification_timeout,
+        ] {
             if !seconds.is_finite() || seconds <= 0.0 || seconds > 600.0 {
                 return Err(Fault("INVALID_CONFIG"));
             }
