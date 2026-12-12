@@ -11,6 +11,7 @@ mod client;
 mod command;
 mod config;
 mod data;
+mod downloads;
 mod framing;
 mod identity;
 mod install;

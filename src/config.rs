@@ -42,6 +42,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn navigation_timeout_ms(&self) -> u64 {
+        (self.navigation_timeout * 1000.0).ceil() as u64
+    }
     pub fn load(root: &Path) -> Result<Self> {
         let raw = read_small(&root.join("config.toml"), 32768)?;
         let config: Self =

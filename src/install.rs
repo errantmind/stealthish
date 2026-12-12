@@ -118,6 +118,7 @@ pub fn ready(root: &Path, name: &str, source: &str) -> Result<bool> {
             "driver/package/cli.js",
             "driver/package/lib/coreBundle.js",
             "driver/package/lib/identity.cjs",
+            "driver/package/lib/careful.cjs",
             if cfg!(windows) {
                 "browser/Chrome-bin/initial_preferences"
             } else {
@@ -213,6 +214,140 @@ pub fn recover(root: &Path, lock: &ProfileLock, explicit: bool) -> Result<Value>
     Ok(json!({"code":"OK","release":journal.previous,"preservedState":kept}))
 }
 
+// Retire only proven former selections, not everything in releases/. A manually
+// staged installation has no superseded profile backup and is never a candidate.
+fn retire_superseded(root: &Path, current: &Journal, _lock: &ProfileLock) -> Result<()> {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_PAIRS: usize = 8;
+    #[derive(Deserialize)]
+    struct Selection {
+        release: String,
+    }
+    let real_directory = |path: &Path| -> Result<bool> {
+        let info = fs::symlink_metadata(path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if info.file_attributes() & 0x400 != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(info.is_dir())
+    };
+    let generated = |suffix: &str| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let recovery = root.join("recovery");
+    let releases = root.join("releases");
+    if root.join(MARKER).try_exists()? || !real_directory(&recovery)? || !real_directory(&releases)?
+    {
+        return Err(Fault("MAINTENANCE_REQUIRED"));
+    }
+    // Inventory first. A retained post-update launcher can refer to an otherwise
+    // obsolete executable. Never infer a safe deletion from a partial inventory.
+    let mut keep = Vec::with_capacity(2 * MAX_ENTRIES + 2);
+    keep.push(current.candidate.clone());
+    keep.extend(current.previous.iter().cloned());
+    let mut pairs = Vec::with_capacity(MAX_ENTRIES);
+    for (index, entry) in fs::read_dir(&recovery)?.enumerate() {
+        if index >= MAX_ENTRIES {
+            return Err(Fault("BACKUP_LIMIT"));
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == current.backup || !name.strip_prefix("native-").is_some_and(generated) {
+            continue;
+        }
+        let dir = entry.path();
+        if !real_directory(&dir)? {
+            continue;
+        }
+        let archived = dir.join("post-update").try_exists()?
+            || dir.join(".keep").try_exists()?
+            || fs::read_dir(&dir)?.take(2).count() != 1;
+        for part in ["post-update", "original"] {
+            let saved = dir.join(part);
+            if !saved.try_exists()? || !real_directory(&saved)? {
+                continue;
+            }
+            let path = saved.join("config.toml");
+            if !path.try_exists()? {
+                // First installation has no previous selection and usually an empty backup.
+                if !archived && part == "original" && fs::read_dir(&saved)?.next().is_none() {
+                    pairs.push((dir.clone(), None));
+                }
+                continue;
+            }
+            let raw = read_small(&path, 32768)?;
+            let selected: Selection =
+                toml::from_str(str::from_utf8(&raw).map_err(|_| Fault("INVALID_CONFIG"))?)
+                    .map_err(|_| Fault("INVALID_CONFIG"))?;
+            let release = selected.release;
+            release_id(&release)?;
+            if archived
+                || !saved.join(LAUNCHER).is_file()
+                || !saved.join("state/blocker.json").is_file()
+            {
+                keep.push(release);
+            } else {
+                pairs.push((dir.clone(), Some(release)));
+            }
+        }
+    }
+    let mut retired = 0;
+    for (dir, release) in pairs {
+        if retired == MAX_PAIRS {
+            break;
+        }
+        let Some(name) = release else {
+            fs::remove_dir(dir.join("original"))?;
+            fs::remove_dir(dir)?;
+            retired += 1;
+            continue;
+        };
+        if keep.iter().any(|id| id.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let Some((version, id)) = name
+            .strip_prefix("native-")
+            .and_then(|v| v.rsplit_once('-'))
+        else {
+            continue;
+        };
+        if !generated(id) {
+            continue;
+        }
+        let release = releases.join(&name);
+        if !release.try_exists()?
+            || !real_directory(&release)?
+            || release.join(".keep").try_exists()?
+        {
+            continue;
+        }
+        let manifest: Value =
+            serde_json::from_slice(&read_small(&release.join("manifest.json"), 16384)?)?;
+        if manifest["nativeFormat"] != 1
+            || manifest["release"] != name
+            || manifest["platform"] != TARGET
+            || manifest["appVersion"] != version
+        {
+            continue;
+        }
+        // Delete only the known snapshot tree. Do not recurse into extra siblings.
+        fs::remove_dir_all(dir.join("original"))?;
+        fs::remove_dir(dir)?;
+        fs::remove_dir_all(release)?;
+        retired += 1;
+    }
+    Ok(())
+}
+
 pub async fn activate(root: &Path, name: &str, source: &str, lock: &ProfileLock) -> Result<()> {
     let marker = root.join(MARKER);
     if marker.try_exists()? {
@@ -285,15 +420,16 @@ pub async fn activate(root: &Path, name: &str, source: &str, lock: &ProfileLock)
             return Err(Fault("BACKUP_FAILED"));
         }
     }
-    let bytes = serde_json::to_vec(&Journal {
+    let journal = Journal {
         native_transaction: 1,
         backup,
         candidate: name.into(),
         previous,
         present,
-    })?;
+    };
+    let bytes = serde_json::to_vec(&journal)?;
     atomic_file(&marker, &bytes)?;
-    let activation = async {
+    let activation: Result<()> = async {
         eprintln!("{{\"setup\":\"back-up-saved-profile\"}}");
         for (index, item) in SAVED.iter().enumerate() {
             if present[index] {
@@ -337,5 +473,13 @@ pub async fn activate(root: &Path, name: &str, source: &str, lock: &ProfileLock)
     if activation.is_err() && marker.exists() {
         recover(root, lock, false)?;
     }
-    activation
+    activation?;
+    // Cleanup is outside the committed activation. Failure must not roll it back.
+    if let Err(fault) = retire_superseded(root, &journal, lock) {
+        eprintln!(
+            "{{\"setup\":\"retention-incomplete\",\"code\":\"{}\"}}",
+            fault.0
+        );
+    }
+    Ok(())
 }

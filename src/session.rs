@@ -4,6 +4,7 @@ use crate::{
     browser::Browser,
     config::Config,
     data::*,
+    downloads::Downloads,
     observe::{self, Observations, flag, number, string},
     verification::{PendingSearch, Verification, is_pause},
 };
@@ -28,6 +29,15 @@ pub struct Request {
     pub params: Value,
 }
 impl Request {
+    pub const COLLECTION_MS: u64 = 30_000;
+    pub fn is_navigation(&self) -> bool {
+        matches!(
+            self.operation.as_str(),
+            "navigate" | "search" | "manual_open"
+        ) || (self.operation == "tabs"
+            && self.params["action"] == "new"
+            && self.params.get("url").is_some())
+    }
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != 1 || self.id.is_empty() || self.id.len() > 128 {
             return Err(Fault("INVALID_REQUEST"));
@@ -203,6 +213,7 @@ pub struct Session {
     engines: Value,
     config: Config,
     artifacts: Artifacts,
+    downloads: Downloads,
     scratch: String,
     paused: ArrayVec<SitePause, 64>,
     failure_response: Option<DocumentResponse>,
@@ -215,6 +226,18 @@ fn domain(url: &url::Url) -> &str {
     url.host_str()
         .map(|v| psl::domain_str(v).unwrap_or(v))
         .unwrap_or("")
+}
+fn download_navigation(error: &playwright_rs::Error) -> bool {
+    let (playwright_rs::Error::ProtocolError(message) | playwright_rs::Error::ServerError(message)) =
+        error
+    else {
+        return false;
+    };
+    // The binding appends a space and stack trace. Do not match text in the URL or stack.
+    message.lines().next().is_some_and(|line| {
+        let reason = line.split_once(" at ").map_or(line, |(reason, _)| reason);
+        reason.trim_end().ends_with("Download is starting")
+    })
 }
 fn document_address(url: &str) -> [u8; 32] {
     // A fragment does not identify a different HTTP resource. Do not store queries or credentials.
@@ -378,6 +401,18 @@ impl Session {
             }
         }
         if let Some(response) = self.failure_response {
+            // A closed or evicted tab no longer has a live slot. Its ID is still the
+            // operator's handle for the restriction, including any unexpired Retry-After.
+            if self.inspected.is_none()
+                && let Some(pause) = self
+                    .paused
+                    .iter()
+                    .find(|p| p.response.restricted_host == response.restricted_host)
+            {
+                result["data"]["tabId"] = json!(pause.tab_id.as_str());
+                result["data"]["tabOpen"] = json!(false);
+                result["data"]["manualPauseRecheck"] = json!(true);
+            }
             if response.status != 0 {
                 result["data"]["httpStatus"] = json!(response.status);
             }
@@ -535,6 +570,7 @@ impl Session {
                 })
                 .await?;
         }
+        let downloads = Downloads::attach(root, &browser.context, config.headless).await?;
         let mut s = Self {
             tabs: (0..config.tab_limit).map(|_| Tab::default()).collect(),
             browser,
@@ -546,6 +582,7 @@ impl Session {
             engines: serde_json::from_str(ENGINES)?,
             config,
             artifacts: Artifacts::new(root)?,
+            downloads,
             scratch: String::with_capacity(FULL_TEXT_BYTES),
             paused: ArrayVec::new(),
             failure_response: None,
@@ -703,6 +740,7 @@ impl Session {
             page.on_framenavigated(frame_changed.clone()).await?;
             page.on_frameattached(frame_changed.clone()).await?;
             page.on_framedetached(frame_changed).await?;
+            self.downloads.bind_page(index, page.guid(), tab.id);
             tab.page = Some(page);
             self.active = index;
         }
@@ -817,11 +855,11 @@ impl Session {
                 Err(fault) => fault,
             };
             if !matches!(fault.0, "VERIFICATION_PENDING" | "CHALLENGE_REQUIRED") {
-                if is_pause(fault) {
-                    if let Some(encounter) = &mut self.tabs[i].verification {
-                        encounter.failed = true;
-                        encounter.fault = Some(fault);
-                    }
+                if is_pause(fault)
+                    && let Some(encounter) = &mut self.tabs[i].verification
+                {
+                    encounter.failed = true;
+                    encounter.fault = Some(fault);
                 }
                 return Err(fault);
             }
@@ -915,10 +953,7 @@ impl Session {
                     | playwright_rs::Error::ServerError(message),
                 ) if message.contains("Execution context was destroyed")
                     || message.contains("Cannot find context")
-                    || message.contains("no execution context") =>
-                {
-                    ()
-                }
+                    || message.contains("no execution context") => {}
                 Err(error) => return Err(error.into()),
             }
             reads_left -= 1;
@@ -1112,6 +1147,17 @@ impl Session {
                     "The result count or a result field exceeded its collection limit."
                 ));
         }
+        // If a snapshot collected the pending search, retain its references and file
+        // separately. A snapshot artifact must never be labelled as the search text.
+        if out["data"].get("snapshotAttempts").is_some() {
+            let mut snapshot = json!({"truncation":out["truncation"].take()});
+            for key in ["text", "artifact", "snapshotAttempts"] {
+                if let Some(value) = out["data"].as_object_mut().expect("data").remove(key) {
+                    snapshot[key] = value;
+                }
+            }
+            out["data"]["snapshot"] = snapshot;
+        }
         let data = &mut out["data"];
         data["engine"] = json!(args["engine"]["id"]);
         data["kind"] = search["kind"].take();
@@ -1137,6 +1183,7 @@ impl Session {
     }
     pub async fn execute(&mut self, r: &Request) -> Result<Value> {
         // Execute the user's action exactly once. Only observations can be continued below.
+        let before = self.downloads.sequence();
         let result = self.perform(r).await;
         let mut out = match result {
             Ok(out) => out,
@@ -1145,6 +1192,9 @@ impl Session {
         };
         if !self.config.headless {
             return Ok(out);
+        }
+        if self.inspected.is_none() && out["status"] == "paused" {
+            self.failure_context(&mut out);
         }
         if let Some(index) = self.inspected {
             // Only result collection may continue when its page changes during capture.
@@ -1183,10 +1233,16 @@ impl Session {
                             .push(json!(error.message())),
                     }
                 }
-                if self.tabs[index]
-                    .verification
-                    .as_ref()
-                    .is_some_and(|e| e.fault.is_none())
+                // A successful operator handback can finish a pending search even when
+                // the original pause was document-scoped and had no encounter object.
+                let resumed_search = r.operation == "resume"
+                    && out["status"] == "ok"
+                    && self.tabs[index].pending_search.is_some();
+                if resumed_search
+                    || self.tabs[index]
+                        .verification
+                        .as_ref()
+                        .is_some_and(|e| e.fault.is_none())
                 {
                     out["status"] = json!("ok");
                     out["code"] = json!("OK");
@@ -1284,32 +1340,58 @@ impl Session {
                             }
                         }
                     }
-                    if out["data"]["image"]["imageId"].as_str().is_none() {
-                        if let Some(challenge) = out["data"].get_mut("challenge") {
-                            challenge["allowInput"] = json!(false);
-                        }
+                    if out["data"]["image"]["imageId"].as_str().is_none()
+                        && let Some(challenge) = out["data"].get_mut("challenge")
+                    {
+                        challenge["allowInput"] = json!(false);
                     }
                 }
                 break;
             }
         }
+        // Only tabs list collects all tabs' receipts, including closed popup tabs.
+        // Status, handback and failed observations cannot drain another action’s results.
+        let list = r.operation == "tabs" && out["data"]["tabs"].is_array();
+        if list || (out["status"] == "ok" && (r.is_navigation() || r.operation == "interact")) {
+            self.downloads.report(&mut out, list, before).await;
+        }
         Ok(out)
+    }
+    fn site_pauses(&self) -> Value {
+        let mut pauses = json!([]);
+        for pause in &self.paused {
+            let open = self.tabs.iter().any(|tab| {
+                tab.id == pause.tab_id && tab.page.as_ref().is_some_and(|page| !page.is_closed())
+            });
+            pauses.as_array_mut().expect("site pauses").push(json!({
+                "tabId":pause.tab_id.as_str(), "host":pause.response.restricted_host.as_str(),
+                "code":pause.fault.0, "tabOpen":open, "retryAfterSeconds":pause.response.retry_after_s()
+            }));
+        }
+        pauses
     }
     pub async fn status(&mut self, id: &str) -> Result<Value> {
         let mut out = reply(id);
-        out["data"] = json!({"running":!self.browser.context.is_closed(),"mode":if self.config.headless{"headless"}else{"headed"},"release":self.config.release,"appVersion":VERSION,"actionTimeoutMs":(self.config.action_timeout*1000.0) as u64,"capabilities":{"piAdapter":1,"visualInput":1,"manualMode":true,"boxes":true,"visualVerification":1,"manualPauseRecheck":true,"searchEngines":["kagi","google","bing","yahoo","duckduckgo","brave"],"tabPolicy":["strict","lru"]},"blocker":self.browser.blocker});
+        out["data"] = json!({
+            "running": !self.browser.context.is_closed(),
+            "mode": if self.config.headless { "headless" } else { "headed" },
+            "release": self.config.release, "appVersion": VERSION,
+            "actionTimeoutMs": (self.config.action_timeout * 1000.0).ceil() as u64,
+            "navigationTimeoutMs": self.config.navigation_timeout_ms(),
+            "collectionTimeoutMs": Request::COLLECTION_MS,
+            "capabilities": {
+                "piAdapter": 1, "visualInput": 1, "manualMode": true, "boxes": true,
+                "visualVerification": 1, "manualPauseRecheck": true,
+                "searchEngines": ["kagi", "google", "bing", "yahoo", "duckduckgo", "brave"],
+                "tabPolicy": ["strict", "lru"]
+            },
+            "blocker": self.browser.blocker
+        });
         if self.config.headless {
             self.sync_tabs().await?;
             out["data"]["selectedTab"] = json!(self.tabs[self.active].id.as_str());
             out["data"]["pausedTabs"] = json!([]);
-            out["data"]["sitePauses"] = json!([]);
-            for pause in &self.paused {
-                out["data"]["sitePauses"].as_array_mut().expect("site pauses").push(json!({
-                        "tabId":pause.tab_id.as_str(), "host":pause.response.restricted_host.as_str(), "code":pause.fault.0,
-                        "tabOpen":self.tabs.iter().any(|tab|tab.id == pause.tab_id && tab.page.as_ref().is_some_and(|p| !p.is_closed())),
-                        "retryAfterSeconds":pause.response.retry_after_s()
-                    }));
-            }
+            out["data"]["sitePauses"] = self.site_pauses();
             for (i, tab) in self.tabs.iter().enumerate() {
                 if tab.page.is_some() {
                     let data = self.metadata(i).await?;
@@ -1356,11 +1438,18 @@ impl Session {
                 None => self.browser.context.new_page().await?,
             };
             self.effect = "unknown";
-            page.goto(
-                url.as_str(),
-                GotoOptions::new().wait_until(WaitUntil::DomContentLoaded),
-            )
-            .await?;
+            if let Err(error) = page
+                .goto(
+                    url.as_str(),
+                    GotoOptions::new()
+                        .timeout(Duration::from_millis(self.config.navigation_timeout_ms()))
+                        .wait_until(WaitUntil::DomContentLoaded),
+                )
+                .await
+                && !download_navigation(&error)
+            {
+                return Err(error.into());
+            }
             out["effect"] = json!("applied");
             out["data"] = json!({"mode":"headed","running":true});
             return Ok(out);
@@ -1376,22 +1465,20 @@ impl Session {
             let id = string(p, "tabId", 64)?;
             if !self.tabs.iter().any(|tab| {
                 tab.id.as_str() == id && tab.page.as_ref().is_some_and(|page| !page.is_closed())
-            }) {
-                if let Some(held) = self
-                    .paused
-                    .iter()
-                    .position(|pause| pause.tab_id.as_str() == id)
-                {
-                    if self.paused[held].response.retry_after_s().unwrap_or(0) > 0 {
-                        return Err(self.held_site(held));
-                    }
-                    self.paused.swap_remove(held);
-                    out["data"] = json!({"releasedClosedTab":id});
-                    out["warnings"] = json!([
-                        "The user released a restriction whose tab was closed. No page was opened or request repeated."
-                    ]);
-                    return Ok(out);
+            }) && let Some(held) = self
+                .paused
+                .iter()
+                .position(|pause| pause.tab_id.as_str() == id)
+            {
+                if self.paused[held].response.retry_after_s().unwrap_or(0) > 0 {
+                    return Err(self.held_site(held));
                 }
+                self.paused.swap_remove(held);
+                out["data"] = json!({"releasedClosedTab":id});
+                out["warnings"] = json!([
+                    "The user released a restriction whose tab was closed. No page was opened or request repeated."
+                ]);
+                return Ok(out);
             }
         }
         let mut index = self.selected(p)?;
@@ -1401,9 +1488,7 @@ impl Session {
             "navigate" => "goto",
             _ => "",
         });
-        let navigation = op == "navigate"
-            || op == "search"
-            || (op == "tabs" && action == "new" && p.get("url").is_some());
+        let navigation = r.is_navigation();
         // For a list, data.tab and its row in data.tabs must describe the same observation.
         let mut listed_tab = None;
         if navigation {
@@ -1465,7 +1550,7 @@ impl Session {
                 .timeout(Duration::from_millis(number(
                     p,
                     "timeoutMs",
-                    (self.config.navigation_timeout * 1000.0) as u64,
+                    self.config.navigation_timeout_ms(),
                     1,
                     600000,
                 )?))
@@ -1501,10 +1586,7 @@ impl Session {
                 match self.inspect(index, false).await {
                     Err(f)
                         if matches!(action, "back" | "forward")
-                            && matches!(f.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") =>
-                    {
-                        ()
-                    }
+                            && matches!(f.0, "AUTH_REQUIRED" | "CONSENT_REQUIRED") => {}
                     checked => checked?,
                 }
             }
@@ -1540,6 +1622,17 @@ impl Session {
             self.drain_responses()?;
             let response = match navigation {
                 Ok(response) => response,
+                Err(error) if download_navigation(&error) => {
+                    // Chrome handed the request to its download manager. The tab still
+                    // shows the previous document; do not snapshot it as the response.
+                    self.tabs[index].pending_search = None;
+                    self.effect = "applied";
+                    out["effect"] = json!(self.effect);
+                    out["data"]["downloadStarted"] = json!(true);
+                    out["data"]["tabId"] = json!(self.tabs[index].id.as_str());
+                    self.browser.check_identity().await?;
+                    return Ok(out);
+                }
                 Err(
                     playwright_rs::Error::ProtocolError(message)
                     | playwright_rs::Error::ServerError(message),
@@ -1632,6 +1725,7 @@ impl Session {
                     self.effect = "applied";
                 }
                 "list" => {
+                    out["data"]["sitePauses"] = self.site_pauses();
                     let rows = &mut out["data"]["tabs"];
                     *rows = json!([]);
                     let rows = rows.as_array_mut().expect("tab list");
@@ -1689,10 +1783,7 @@ impl Session {
                     }
                     Err(fault)
                         if fault.0 == "CHALLENGE_REQUIRED"
-                            || (fault.0 == "VERIFICATION_PENDING" && action == "wait") =>
-                    {
-                        ()
-                    }
+                            || (fault.0 == "VERIFICATION_PENDING" && action == "wait") => {}
                     Err(fault) => return Err(fault),
                 }
                 if action != "wait" && p.get("imageId").is_none() {

@@ -93,12 +93,15 @@ pub async fn run(
                 emit(&mut output, &failed(&request.id, Fault("INVALID_REQUEST"), "none"))?;
                 continue;
             }
-            let navigation_ms = request.params["timeoutMs"].as_u64().unwrap_or(0).min(600_000);
-            let navigation = request.operation == "navigate" || request.operation == "search"
-                || (request.operation == "tabs" && request.params.get("url").is_some());
-            // A navigation budget does not consume the verification/result collection budget.
-            let collection = if navigation { Duration::from_secs(30) } else { Duration::ZERO };
-            let limit = Duration::from_secs_f64(config.action_timeout).max(Duration::from_millis(navigation_ms) + collection);
+            // Reserve collection time after either the configured or the per-call navigation deadline.
+            let action = Duration::from_secs_f64(config.action_timeout);
+            let limit = if request.is_navigation() {
+                let navigation_ms = request.params["timeoutMs"].as_u64()
+                    .unwrap_or_else(|| config.navigation_timeout_ms()).min(600_000);
+                action.max(Duration::from_millis(navigation_ms + Request::COLLECTION_MS))
+            } else {
+                action
+            };
             session.effect = if restart {"unknown"} else {"none"};
             let operation = async {
                 if !restart {return session.execute(&request).await;}

@@ -4,7 +4,7 @@ A Rust executable and async Rust client for retail Chrome. One foreground backen
 
 ## Use with Pi
 
-Use the browser extension on [pi-extensions `master`](https://github.com/errantmind/pi-extensions). For published native releases, Pi selects the host executable, verifies the manifest and binary against GitHub's asset digests, runs `ensure`, and sends requests over stdin. The adapter also recognizes the previous wheel format during rollout. Do not publish a native prerelease until installed Pi clients understand it: they discover prereleases automatically.
+Use the [Pi browser extension](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md). At backend startup Pi selects the newest published release, including prereleases. It checks the manifest and host executable against GitHub’s asset digests, runs `ensure`, and sends requests over stdin. The adapter requires a native release. A missing target or bad download stops setup; Pi does not fall back to an earlier release.
 
 For an unpublished native release, set `PI_STEALTHISH_NATIVE_MANIFEST` to the absolute path of **your own trusted local build** and `PI_STEALTHISH_DATA_DIR` to a separate absolute data directory before starting Pi. This opts in to that local build instead of GitHub. Unset both to return to normal release selection.
 
@@ -24,9 +24,13 @@ Other operations: `snapshot`, `interact`, `tabs`, `screenshot`, `search`, `resta
 
 `AUTH_REQUIRED` and `CONSENT_REQUIRED` apply to the document, not every page on its host. Denial, verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. An open tab is inspected without navigation or input. If the original tab has closed, confirmation releases its remaining restriction without opening a page. An active `Retry-After` cannot be cleared this way.
 
-The alpha.4 candidate restores bounded verification encounters. An automatic check gets one passive wait of up to ten seconds. A remaining check returns `data.challenge`, its encounter ID, and a viewport image. Only `allowInput` permits input; include `verificationId` and the current `imageId`. `allowWait` permits passive waiting only. Each action consumes its image and returns another. The default encounter limit is 40 actions or 300 seconds, shared across calls and rounds. Expiry, failure, consent, sign-in and access denial do not authorize more verification input. Search continuation reads the current page without resubmitting. Frame changes invalidate earlier references and images.
+Verification encounters are bounded. An automatic check gets one passive wait of up to ten seconds. A remaining check returns `data.challenge`, its encounter ID, and a viewport image. Only `allowInput` permits input; include `verificationId` and the current `imageId`. `allowWait` permits passive waiting only. Each action consumes its image and returns another. The default encounter limit is 40 actions or 300 seconds, shared across calls and rounds. Expiry, failure, consent, sign-in and access denial do not authorize more verification input. Search continuation reads the current page without resubmitting. Frame changes invalidate earlier references and images.
 
-A completed driver timeout preserves the session. An interrupted operation whose completion is unknown closes it. Downloads are permitted. Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. `session_status` reports the selected tab, document pauses, and site restrictions, including restrictions whose original tab has closed.
+A completed driver timeout preserves the session. An interrupted operation whose completion is unknown closes it. The navigation budget uses `timeoutMs` or the configured `navigation_timeout`, plus 30 seconds for result collection. `session_status` reports these budgets in milliseconds. Search replies distinguish `truncation.sourceTruncated` (collection limits) from the returned text limit.
+
+Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. `session_status` and `tabs list` include `sitePauses`, with the original tab ID, host, reason, open/closed state and remaining server delay. Closing a tab does not release a restriction.
+
+Completed downloads go to private `artifacts/<id>.download` files. Limits: 32 MiB per saved file, 60 seconds per transfer, eight transfers or uncollected receipts. A receipt includes the saved path, size, suggested name and originating `tabId` when registered. The suggested name never selects a local path. Clicks do not wait for completion. A direct attachment navigation allows 150 ms for a receipt. If `data.pendingDownloads` is nonzero, keep the session open and use `tabs list` to collect `data.downloads` across tabs, including closed ones. `session_status` does not consume receipts. Manual access returns no file metadata.
 
 Off-screen clicks and field entry first use native wheel input, with a five-second allowance across enclosing frames. Long documents and clipped containers retain the driver's visibility fallback. The driver still checks the target and hit position before input. Visual dragging is not currently exposed.
 
@@ -36,7 +40,9 @@ The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operatio
 
 `ensure` downloads the pinned Patchright core, private Node and official Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. On Windows only, fresh setup can use Chrome's per-executable `initial_preferences`. No registry writes or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
 
-`status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous closed profile, settings, and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains the post-update state separately. Keep a previous Python release and its environment if you still need rollback to dev17.
+`status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous release, closed profile, settings and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains post-update data separately.
+
+After successful activation, up to eight superseded automatic native releases and their backups are retired. To retain an older pair, put a `.keep` file in its `releases/<id>/` or `recovery/<id>/` directory before updating. The selected release, current rollback pair, post-update archives, manually named releases, legacy installations and user artifacts are excluded. Reusing an installation does not run cleanup.
 
 `prepare`, `activate`, `recover`, and the running browser share one exclusive lock per data directory. `status` can read the selected installation while another release is being staged. Wait for activation or recovery to finish if you need a consistent status report; those commands replace the files it reads.
 
@@ -51,6 +57,8 @@ cargo run --locked --release --features packaging --bin package-release -- \
   target/linux-release/x86_64-unknown-linux-gnu/release/stealthish \
   target/x86_64-pc-windows-gnu/release/stealthish.exe dist
 ```
+
+The Windows GNU linker writes a zero PE timestamp through `.cargo/config.toml`. The packer rejects a nonzero COFF timestamp. Rebuild with the same compiler and linker; no original build time is required.
 
 The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish. Before release, check both retail pins against [Google’s desktop security updates](https://chromereleases.googleblog.com/search/label/Stable%20updates). When Chrome or the driver changes, verify that an embedded origin cannot read the same origin’s storage under a different top-level site.
 

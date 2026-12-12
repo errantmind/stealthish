@@ -1,3 +1,7 @@
-# Runtime setup supplies the pinned stock Node driver. Builds must not download browsers.
+# Runtime setup supplies the pinned Node driver. Builds must not download browsers.
 [env]
 PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1"
+
+# MinGW otherwise puts the time of linking in the PE/COFF header.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--no-insert-timestamp"]

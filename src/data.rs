@@ -138,6 +138,10 @@ impl Fault {
             "INVALID_CONFIG" => "The selected configuration is invalid.",
             "TLS_TRUST_UNAVAILABLE" => "Setup could not load the host certificate store.",
             "DOWNLOAD_FAILED" => "A required component could not be downloaded.",
+            "ATTACHMENT_FAILED" => "Chrome did not complete the download. No file was saved.",
+            "ATTACHMENT_LIMIT" => {
+                "The download exceeds the 32 MiB artifact limit. No file was saved."
+            }
             "CHECKSUM_FAILED" => "The component did not match the selected release digest.",
             "INVALID_REQUEST" => "The request is not valid for this operation.",
             "CANCELLED" => "The operation was cancelled and was not retried.",
@@ -316,11 +320,40 @@ impl Artifacts {
     }
     pub fn save(&mut self, bytes: &[u8], suffix: &str) -> Result<Value> {
         assert!(matches!(suffix, "html" | "txt" | "png"));
-        assert_eq!(self.path.as_os_str().len(), self.base);
-        if bytes.len() > 32 * 1024 * 1024 {
-            return Err(Fault("CONTENT_LIMIT"));
+        self.store(suffix, bytes.len() as u64, |file| {
+            file.write_all(bytes).map_err(Fault::from)
+        })
+    }
+    pub fn save_download(&mut self, path: &Path) -> Result<Value> {
+        // The driver owns a temporary file. Never use a server-supplied name as a local path.
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(Fault("ATTACHMENT_FAILED"));
         }
-        let mut name = ArrayString::<40>::new();
+        let length = meta.len();
+        self.store("download", length, |file| {
+            let copied = std::io::copy(&mut File::open(path)?.take(length + 1), file)?;
+            if copied != length {
+                return Err(Fault("ATTACHMENT_FAILED"));
+            }
+            Ok(())
+        })
+    }
+    fn store(
+        &mut self,
+        suffix: &str,
+        length: u64,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Value> {
+        assert_eq!(self.path.as_os_str().len(), self.base);
+        if length > 32 * 1024 * 1024 {
+            return Err(Fault(if suffix == "download" {
+                "ATTACHMENT_LIMIT"
+            } else {
+                "CONTENT_LIMIT"
+            }));
+        }
+        let mut name = ArrayString::<48>::new();
         name.push_str(&identifier()?);
         name.push('.');
         name.push_str(suffix);
@@ -334,12 +367,12 @@ impl Artifacts {
                 opts.mode(0o600);
             }
             let mut file = opts.open(&self.path)?;
-            if file.write_all(bytes).is_err() {
+            if let Err(error) = write(&mut file) {
                 drop(file);
                 let _ = fs::remove_file(&self.path);
-                return Err(Fault("FILE_ERROR"));
+                return Err(error);
             }
-            Ok(json!({"path":self.path,"format":suffix,"bytes":bytes.len()}))
+            Ok(json!({"path":self.path,"format":suffix,"bytes":length}))
         })();
         assert!(self.path.pop());
         outcome

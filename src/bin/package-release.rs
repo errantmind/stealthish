@@ -161,6 +161,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("invalid Windows target".into());
             }
+            if bytes.get(offset + 8..offset + 12) != Some(&[0; 4]) {
+                return Err(
+                    "Windows COFF timestamp must be zero; build with the repository's MinGW flags"
+                        .into(),
+                );
+            }
         }
         let filename = format!("stealthish-{version}-{target}{ext}");
         let sha = sha256_hex(&Sha256::digest(&bytes));
