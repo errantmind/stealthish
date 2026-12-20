@@ -58,12 +58,6 @@ impl Fault {
     pub fn message(self) -> &'static str {
         match self.0 {
             "AUTH_REQUIRED" => "This document requires sign-in. Public pages remain available.",
-            "ACCOUNT_UNKNOWN" => {
-                "An existing account on this site must be known before sign-in. No input was sent."
-            }
-            "SIGN_IN_TARGET" => {
-                "The current sign-in form, origin or control did not match. No input was sent."
-            }
             "CONSENT_REQUIRED" => {
                 "This document needs a consent decision. Return control to a person; other public pages remain available."
             }
