@@ -319,7 +319,7 @@ impl Artifacts {
         Ok(Self { path, base })
     }
     pub fn save(&mut self, bytes: &[u8], suffix: &str) -> Result<Value> {
-        assert!(matches!(suffix, "html" | "txt" | "png"));
+        assert!(matches!(suffix, "html" | "txt" | "md" | "png"));
         self.store(suffix, bytes.len() as u64, |file| {
             file.write_all(bytes).map_err(Fault::from)
         })

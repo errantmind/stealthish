@@ -1126,10 +1126,7 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
         self.inspect(index, false).await?;
-        let (text, method, fallback_reason) = if matches!(
-            search["kind"].as_str(),
-            Some("redirect" | "fallback")
-        ) {
+        let reading = if matches!(search["kind"].as_str(), Some("redirect" | "fallback")) {
             let warning = if search["kind"] == "redirect" {
                 "The search redirected away from the engine. No fallback engine was used."
             } else {
@@ -1144,7 +1141,13 @@ impl Session {
             let Value::String(text) = search["text"].take() else {
                 return Err(Fault("INVALID_OBSERVATION"));
             };
-            (text, "engine-dom", None)
+            observe::Reading {
+                text,
+                format: "text",
+                method: "engine-dom",
+                fallback_reason: None,
+                warning: None,
+            }
         };
         self.inspect(index, false).await?;
         if document != self.tabs[index].document_stamp {
@@ -1177,16 +1180,11 @@ impl Session {
             .get_mut("results")
             .map(Value::take)
             .unwrap_or_else(|| json!([]));
-        data["method"] = json!(method);
-        if let Some(reason) = fallback_reason {
-            data["fallbackReason"] = json!(reason);
-        }
         if let Some(observed) = search["observedResults"].as_u64() {
             data["observedResults"] = json!(observed);
         }
         let options = json!({"saveOnTruncation":pending.save_on_truncation, "saveArtifact":source_truncated && pending.save_on_truncation});
-        out["truncation"] =
-            observe::text_result(&text, pending.limit, &options, &mut self.artifacts, data)?;
+        reading.write(out, pending.limit, &options, &mut self.artifacts)?;
         out["truncation"]["sourceTruncated"] = json!(source_truncated);
         if source_truncated {
             out["truncation"]["truncated"] = json!(true);
@@ -1876,7 +1874,7 @@ impl Session {
                 }
                 "extract" => {
                     let document = self.tabs[index].document_stamp;
-                    let (text, method, fallback_reason) = observe::readable(&page).await?;
+                    let reading = observe::readable(&page).await?;
                     let html = if flag(p, "includeHtml")? {
                         let html:Option<String>=page.evaluate("() => {const h=document.documentElement.outerHTML;return h.length<=2000000?'<!doctype html>\\n'+h:null;}",None::<&()>).await?;
                         Some(html.ok_or(Fault("CONTENT_LIMIT"))?)
@@ -1887,23 +1885,7 @@ impl Session {
                     if document != self.tabs[index].document_stamp {
                         return Err(Fault("DOCUMENT_LOADING"));
                     }
-                    out["truncation"] = observe::text_result(
-                        &text,
-                        limit,
-                        p,
-                        &mut self.artifacts,
-                        &mut out["data"],
-                    )?;
-                    out["data"]["method"] = json!(method);
-                    if let Some(reason) = fallback_reason {
-                        out["data"]["fallbackReason"] = json!(reason);
-                        out["warnings"]
-                            .as_array_mut()
-                            .expect("warnings")
-                            .push(json!(
-                                "Article extraction used filtered page text; see fallbackReason."
-                            ));
-                    }
+                    reading.write(&mut out, limit, p, &mut self.artifacts)?;
                     if let Some(html) = html {
                         out["data"]["htmlArtifact"] =
                             self.artifacts.save(html.as_bytes(), "html")?;

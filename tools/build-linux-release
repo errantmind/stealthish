@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Linux asset in the official Rust 1.91.0 / Debian 11 amd64 image.
+# Pin Debian 11 for the GNU ABI. rustup selects the compiler from the checkout.
 set -eu
 cd "$(dirname "$0")/.."
 case "${CONTAINER_ENGINE:-}" in
@@ -16,6 +16,7 @@ trap 'exit 1' HUP INT TERM
 # Only build inputs enter the container. Return the executable via stdout, so
 # neither the checkout nor the output requires host/container UID mapping.
 "$engine" run --rm --platform linux/amd64 -w /src \
+    -v "$PWD/rust-toolchain.toml:/src/rust-toolchain.toml:ro" \
     -v "$PWD/Cargo.toml:/src/Cargo.toml:ro" -v "$PWD/Cargo.lock:/src/Cargo.lock:ro" \
     -v "$PWD/.cargo/config.toml:/src/.cargo/config.toml:ro" \
     -v "$PWD/src:/src/src:ro" -v "$PWD/distribution:/src/distribution:ro" \

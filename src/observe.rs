@@ -351,33 +351,129 @@ fn snapshot_fault(error: playwright_rs::Error) -> Fault {
 
 const GEOMETRY: &str = "() => [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,document.documentElement.scrollWidth,document.documentElement.scrollHeight,visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop]";
 
-pub async fn readable(page: &Page) -> Result<(String, &'static str, Option<&'static str>)> {
+pub struct Reading {
+    pub text: String,
+    pub format: &'static str,
+    pub method: &'static str,
+    pub fallback_reason: Option<&'static str>,
+    pub warning: Option<&'static str>,
+}
+
+impl Reading {
+    pub fn write(
+        self,
+        out: &mut Value,
+        limit: usize,
+        options: &Value,
+        artifacts: &mut Artifacts,
+    ) -> Result<()> {
+        let data = &mut out["data"];
+        data["format"] = json!(self.format);
+        data["method"] = json!(self.method);
+        if let Some(reason) = self.fallback_reason {
+            data["fallbackReason"] = json!(reason);
+        }
+        out["truncation"] = text_result(&self.text, limit, options, artifacts, data)?;
+        if let Some(warning) = self.warning {
+            out["warnings"]
+                .as_array_mut()
+                .expect("warnings")
+                .push(json!(warning));
+        }
+        Ok(())
+    }
+}
+
+pub async fn readable(page: &Page) -> Result<Reading> {
     let mut captured: Value = page
         .evaluate(include_str!("pages/extract.js"), None::<&()>)
         .await?;
     if captured["tooLarge"] == true {
         return Err(Fault("CONTENT_LIMIT"));
     }
-    let html = captured["html"].take();
-    let fallback = captured["text"].take();
+    let Value::String(text) = captured["text"].take() else {
+        return Err(Fault("EXTRACTION_FAILED"));
+    };
+    let structured = match captured["kind"].as_str() {
+        Some(kind @ ("text" | "markdown")) => {
+            return Ok(Reading {
+                text,
+                format: if kind == "markdown" {
+                    "markdown"
+                } else {
+                    "text"
+                },
+                method: "document-text",
+                fallback_reason: None,
+                warning: None,
+            });
+        }
+        Some("structured") => true,
+        Some("article") => false,
+        _ => return Err(Fault("EXTRACTION_FAILED")),
+    };
+    let Value::String(html) = captured["html"].take() else {
+        return Err(Fault("EXTRACTION_FAILED"));
+    };
+    if html.len() > FULL_TEXT_BYTES {
+        return Err(Fault("CONTENT_LIMIT"));
+    }
     let parsed = tokio::task::spawn_blocking(move || {
+        if structured {
+            use html_to_markdown_rs::{
+                CodeBlockStyle, ConversionOptions, HeadingStyle, InlineDataMedia,
+            };
+            let options = ConversionOptions {
+                heading_style: HeadingStyle::Atx,
+                code_block_style: CodeBlockStyle::Backticks,
+                compact_tables: true,
+                wrap: false,
+                extract_metadata: false,
+                inline_data_media: InlineDataMedia::AltTextOnly,
+                max_input_size: Some(FULL_TEXT_BYTES as u64),
+                ..Default::default()
+            };
+            let result =
+                html_to_markdown_rs::convert(&html, options).map_err(|_| "conversion-failed")?;
+            let content = result
+                .content
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("empty-markdown")?;
+            return Ok(Reading {
+                text: content,
+                format: "markdown",
+                method: "html-to-markdown-rs",
+                fallback_reason: None,
+                warning: (!result.warnings.is_empty()).then_some(
+                    "Markdown conversion reported a warning; structure may be incomplete.",
+                ),
+            });
+        }
         let options = trafilatura::Options::default()
             .with_focus(trafilatura::ExtractionFocus::FavorPrecision)
             .with_exclude_comments(true)
             .with_html_date_mode(trafilatura::HtmlDateMode::Disabled);
-        match trafilatura::extract(html.as_str().unwrap_or(""), &options) {
-            Ok(value) if !value.content_text.trim().is_empty() => Ok(value.content_text),
-            Ok(_) => Err("no-article"),
-            Err(_) => Err("parser-failed"),
+        let article = trafilatura::extract(&html, &options).map_err(|_| "parser-failed")?;
+        if article.content_text.trim().is_empty() {
+            return Err("no-article");
         }
+        Ok(Reading {
+            text: article.content_text,
+            format: "text",
+            method: "trafilatura-rust",
+            fallback_reason: None,
+            warning: None,
+        })
     })
     .await
     .map_err(|_| Fault("EXTRACTION_FAILED"))?;
-    match (parsed, fallback) {
-        (Ok(text), _) => Ok((text, "trafilatura-rust", None)),
-        (Err(reason), Value::String(text)) => Ok((text, "browser-filtered-text", Some(reason))),
-        _ => Err(Fault("EXTRACTION_FAILED")),
-    }
+    Ok(parsed.unwrap_or_else(|reason| Reading {
+        text,
+        format: "text",
+        method: "browser-filtered-text",
+        fallback_reason: Some(reason),
+        warning: Some("Extraction used filtered page text; see fallbackReason."),
+    }))
 }
 
 pub fn text_result(
@@ -402,7 +498,12 @@ pub fn text_result(
     data["text"] = json!(&text[..end]);
     let truncated = count > limit;
     if flag(p, "saveArtifact")? || (truncated && flag(p, "saveOnTruncation")?) {
-        data["artifact"] = artifacts.save(text.as_bytes(), "txt")?;
+        let suffix = if data["format"] == "markdown" {
+            "md"
+        } else {
+            "txt"
+        };
+        data["artifact"] = artifacts.save(text.as_bytes(), suffix)?;
     }
     Ok(json!({"truncated":truncated,"limit":limit,"characters":count}))
 }
