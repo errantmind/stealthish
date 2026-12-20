@@ -87,6 +87,7 @@ impl Request {
                 "waitAfterMs",
                 "imageId",
                 "verificationId",
+                "signIn",
             ],
             "tabs" => &["tabId", "action", "url", "waitUntil", "timeoutMs"],
             "restart" => &["acknowledgeStateLoss"],
@@ -101,6 +102,30 @@ impl Request {
             .is_some_and(|p| p.keys().all(|k| keys.contains(&k.as_str())))
         {
             return Err(Fault("INVALID_REQUEST"));
+        }
+        if let Some(sign_in) = self.params.get("signIn") {
+            // The caller must know the account before the first input. Never probe the
+            // site to discover whether an address is registered. No credential is stored.
+            if !matches!(
+                sign_in["accountEvidence"].as_str(),
+                Some("user-confirmed" | "prior-sign-in")
+            ) {
+                return Err(Fault("ACCOUNT_UNKNOWN"));
+            }
+            let action = self.params["action"].as_str();
+            if !sign_in.as_object().is_some_and(|fields| fields.len() == 2)
+                || string(sign_in, "origin", 320)?.is_empty()
+                || string(&self.params, "tabId", 64)?.is_empty()
+                || string(&self.params, "ref", 96)?.is_empty()
+                || !matches!(action, Some("fill" | "type" | "press" | "click"))
+                || (action == Some("press")
+                    && !matches!(self.params["key"].as_str(), Some("Enter" | "Tab")))
+                || ["selector", "imageId", "verificationId", "x", "y"]
+                    .iter()
+                    .any(|key| self.params.get(key).is_some())
+            {
+                return Err(Fault("INVALID_REQUEST"));
+            }
         }
         Ok(())
     }
@@ -138,6 +163,7 @@ struct Tab {
     seen: u64,
     observations: Observations,
     login_form: bool,
+    optional_sign_in: bool,
     document_pause: Option<Fault>,
     verification: Option<Verification>,
     pending_search: Option<PendingSearch>,
@@ -155,6 +181,7 @@ impl Default for Tab {
             seen: 0,
             observations: Observations::default(),
             login_form: false,
+            optional_sign_in: false,
             document_pause: None,
             verification: None,
             pending_search: None,
@@ -249,6 +276,19 @@ fn document_address(url: &str) -> [u8; 32] {
     .into()
 }
 impl Tab {
+    fn sign_in_origin(&self) -> Option<url::Url> {
+        match self.document_pause {
+            Some(Fault("AUTH_REQUIRED"))
+                if self.observed_rule.as_str() == "sign-in-document-or-dialog" => {}
+            None if self.optional_sign_in => {}
+            _ => return None,
+        }
+        let current = self.page.as_ref()?.url();
+        if self.document_stamp?.0 != document_address(&current) {
+            return None;
+        }
+        http_url(&current).ok()
+    }
     fn response_for(&self, url: &str) -> DocumentResponse {
         let response = self.network.lock().expect("tab network state").1;
         if response.status != 0 && response.address == document_address(url) {
@@ -384,6 +424,14 @@ impl Session {
         if let Some(index) = self.inspected {
             let tab = &self.tabs[index];
             result["data"]["tabId"] = json!(tab.id.as_str());
+            if result["code"] == "AUTH_REQUIRED"
+                && let Some(url) = tab.sign_in_origin()
+            {
+                result["data"]["authentication"] = json!({
+                    "state":"required", "required":true, "origin":&url[..url::Position::BeforePath],
+                    "input":"existing-account"
+                });
+            }
             if tab.document_pause.is_some() || self.paused.iter().any(|p| p.tab_id == tab.id) {
                 result["data"]["manualPauseRecheck"] = json!(true);
             }
@@ -719,6 +767,7 @@ impl Session {
                 .expect("tab id fits");
             tab.seen = u64::from(self.tick);
             tab.login_form = false;
+            tab.optional_sign_in = false;
             tab.document_pause = None;
             tab.verification = None;
             tab.pending_search = None;
@@ -892,6 +941,7 @@ impl Session {
         self.update_popup_limits();
         self.failure_response = None;
         self.tabs[i].login_form = false;
+        self.tabs[i].optional_sign_in = false;
         self.tabs[i].document_pause = None;
         let page = self.page(i)?;
         let tab_id = self.tabs[i].id;
@@ -967,6 +1017,7 @@ impl Session {
             .filter(|v| v.is_finite())
             .map(|origin| (document_address(url.as_str()), origin.to_bits()));
         self.tabs[i].login_form = state["form"] == true;
+        self.tabs[i].optional_sign_in = state["optional"] == true;
         let reason = if state["rule"] == "" && response.restriction.is_some() {
             response.source
         } else {
@@ -1224,7 +1275,12 @@ impl Session {
                 if out["status"] == "paused" {
                     self.failure_context(&mut out);
                 }
-                if out["status"] == "paused" && out["data"]["image"].is_null() {
+                // A sign-in page may display the address or a one-time code. Only
+                // capture it on an explicit screenshot request, never after typing.
+                if out["status"] == "paused"
+                    && out["code"] != "AUTH_REQUIRED"
+                    && out["data"]["image"].is_null()
+                {
                     match self.checked_image(index, &json!({}), true).await {
                         Ok(image) => out["data"]["image"] = image,
                         Err(error) => out["warnings"]
@@ -1233,9 +1289,9 @@ impl Session {
                             .push(json!(error.message())),
                     }
                 }
-                // A successful operator handback can finish a pending search even when
-                // the original pause was document-scoped and had no encounter object.
-                let resumed_search = r.operation == "resume"
+                // Once sign-in or manual handback clears the pause, collect the
+                // existing results without submitting the search again.
+                let resumed_search = (r.operation == "resume" || r.params.get("signIn").is_some())
                     && out["status"] == "ok"
                     && self.tabs[index].pending_search.is_some();
                 if resumed_search
@@ -1254,12 +1310,14 @@ impl Session {
                             Ok(()) => self.tabs[index].pending_search = None,
                             Err(fault) if is_pause(fault) => {
                                 out = failed(&r.id, fault, self.effect);
-                                match self.checked_image(index, &json!({}), true).await {
-                                    Ok(image) => out["data"]["image"] = image,
-                                    Err(error) => out["warnings"]
-                                        .as_array_mut()
-                                        .expect("warnings")
-                                        .push(json!(error.message())),
+                                if fault.0 != "AUTH_REQUIRED" {
+                                    match self.checked_image(index, &json!({}), true).await {
+                                        Ok(image) => out["data"]["image"] = image,
+                                        Err(error) => out["warnings"]
+                                            .as_array_mut()
+                                            .expect("warnings")
+                                            .push(json!(error.message())),
+                                    }
                                 }
                                 if self.tabs[index]
                                     .verification
@@ -1381,7 +1439,7 @@ impl Session {
             "collectionTimeoutMs": Request::COLLECTION_MS,
             "capabilities": {
                 "piAdapter": 1, "visualInput": 1, "manualMode": true, "boxes": true,
-                "visualVerification": 1, "manualPauseRecheck": true,
+                "visualVerification": 1, "manualPauseRecheck": true, "accountSignIn": 1,
                 "searchEngines": ["kagi", "google", "bing", "yahoo", "duckduckgo", "brave"],
                 "tabPolicy": ["strict", "lru"]
             },
@@ -1766,8 +1824,22 @@ impl Session {
                     return Err(Fault("NO_PENDING_PAUSE"));
                 }
             }
+            let sign_in = p.get("signIn");
             let verifying = op == "interact" && p.get("verificationId").is_some();
-            if verifying {
+            if let Some(account) = sign_in {
+                // A sign-in form can be optional. A different restriction or a bare
+                // HTTP 401 cannot grant access, even with an existing account.
+                match self.inspect(index, false).await {
+                    Ok(()) | Err(Fault("AUTH_REQUIRED")) => {}
+                    Err(fault) => return Err(fault),
+                }
+                let url = self.tabs[index]
+                    .sign_in_origin()
+                    .ok_or(Fault("SIGN_IN_TARGET"))?;
+                if account["origin"] != url[..url::Position::BeforePath] {
+                    return Err(Fault("SIGN_IN_TARGET"));
+                }
+            } else if verifying {
                 let id = string(p, "verificationId", 64)?;
                 if self.tabs[index]
                     .verification
@@ -1889,6 +1961,9 @@ impl Session {
                 }
                 "interact" => {
                     let visual = p.get("imageId").is_some();
+                    let check_optional = self.tabs[index].optional_sign_in
+                        && !verifying
+                        && matches!(action, "click" | "fill" | "press" | "type" | "key");
                     let obs = &mut self.tabs[index].observations;
                     if visual {
                         obs.check_image(&page, string(p, "imageId", 64)?).await?;
@@ -1915,6 +1990,33 @@ impl Session {
                     } else {
                         None
                     };
+                    if sign_in.is_some() || check_optional {
+                        // Global `key` uses the focused control even when a caller also
+                        // supplied a ref. Check the same target that receives the input.
+                        let allowed: bool = if let Some(target) = &locator
+                            && action != "key"
+                        {
+                            let origin = sign_in.map(|account| &account["origin"]);
+                            target
+                                .evaluate(include_str!("pages/state.js"), origin)
+                                .await?
+                        } else {
+                            assert!(sign_in.is_none(), "sign-in requires a snapshot reference");
+                            let hit = match point {
+                                Some((x, y)) => json!({"x":x,"y":y}),
+                                None => json!({"focused":true}),
+                            };
+                            page.evaluate(include_str!("pages/state.js"), Some(&hit))
+                                .await?
+                        };
+                        if !allowed {
+                            return Err(Fault(if sign_in.is_some() {
+                                "SIGN_IN_TARGET"
+                            } else {
+                                "ACCOUNT_UNKNOWN"
+                            }));
+                        }
+                    }
                     obs.invalidate();
                     if verifying && action != "wait" {
                         let encounter = self.tabs[index]
@@ -1959,7 +2061,7 @@ impl Session {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     self.touch(index)?;
                     self.sync_tabs().await?;
-                    if !verifying {
+                    if !verifying && sign_in.is_none() {
                         index = self.active;
                     }
                     if visual || action == "wait" {
@@ -1986,6 +2088,10 @@ impl Session {
             && self.tabs[index].document_pause.is_none()
         {
             out["data"]["authentication"] = json!({"state": "form-present", "required": false});
+            if let Some(url) = self.tabs[index].sign_in_origin() {
+                out["data"]["authentication"]["input"] = json!("existing-account");
+                out["data"]["authentication"]["origin"] = json!(&url[..url::Position::BeforePath]);
+            }
         }
         out["data"]["tab"] = match listed_tab {
             Some(row) => row,
