@@ -22,6 +22,36 @@ pub fn prepare(driver: &Path) -> Result<()> {
             "    const frameRootSelector = `aria-ref=${ref}",
             "    if (childDepth !== void 0 && childDepth <= 0) return [];\n    const frameRootSelector = `aria-ref=${ref}",
         ),
+        // Stop polling an unavailable input target without shortening the action
+        // deadline. Preserve the driver's strict selector and frame checks.
+        (
+            "            if (performActionPreChecks) await this._page.performActionPreChecks(progress3);\n            const resolved = await progress3.race(this.selectors.resolveInjectedForSelector(target));",
+            "            const inputTarget = require('./careful.cjs').checkTargetWait(progress3, NonRecoverableDOMError);\n            if (performActionPreChecks) await this._page.performActionPreChecks(progress3);\n            const resolved = await progress3.race(this.selectors.resolveInjectedForSelector(target));",
+        ),
+        (
+            "          const result2 = await action(progress2, retry2);\n          ++retry2;",
+            "          if (retry2) require('./careful.cjs').checkTargetWait(progress2, NonRecoverableDOMError);\n          const result2 = await action(progress2, retry2);\n          ++retry2;",
+        ),
+        // Check the actual node during strict resolution, before any pointer
+        // or wheel input. Visible listbox rows and custom options remain usable.
+        (
+            "                (injected, { info, root, callId }) => {\n                  const elements = injected.querySelectorAll(info.parsed, root || document);",
+            "                (injected, { info, root, callId, inputTarget }) => {\n                  const elements = injected.querySelectorAll(info.parsed, root || document);",
+        ),
+        (
+            "                  const element4 = elements[0];\n                  let log3 = \"\";",
+            r#"                  const element4 = elements[0];
+                  if (inputTarget && elements.length === 1 && element4 instanceof HTMLOptionElement) {
+                    const parent = element4.closest('select, datalist');
+                    const picker = parent && (parent.localName === 'datalist' || (!parent.multiple && parent.size <= 1));
+                    if (picker && !element4.getClientRects().length) throw injected.createStacklessError('NATIVE_OPTION');
+                  }
+                  let log3 = "";"#,
+        ),
+        (
+            "                { info: resolved.info, root: resolved.scope, callId: progress3.metadata.id }",
+            "                { info: resolved.info, root: resolved.scope, callId: progress3.metadata.id, inputTarget }",
+        ),
         // Try native wheel input before the driver's existing clipping fallback.
         // Keep explicit scroll=none, actionability, hit testing and retry ownership.
         (

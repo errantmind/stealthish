@@ -1227,6 +1227,7 @@ impl Session {
                     "ELEMENT_DISABLED"
                     | "ELEMENT_READ_ONLY"
                     | "ELEMENT_NOT_EDITABLE"
+                    | "NATIVE_OPTION"
                     | "AMBIGUOUS_TARGET"
                     | "INVALID_SELECTOR",
                 ),
@@ -1886,6 +1887,18 @@ impl Session {
                 {
                     return Err(Fault("STALE_VERIFICATION"));
                 }
+            }
+            // Selection tracks recency, not Chrome's foreground tab. Activate inside
+            // this serialized request, before checking the live page and input target.
+            if op == "interact"
+                && matches!(
+                    action,
+                    "click" | "hover" | "scroll" | "press" | "key" | "fill" | "type"
+                )
+            {
+                page.bring_to_front().await?;
+            }
+            if verifying {
                 match self.inspect(index, false).await {
                     Ok(()) => {
                         out["data"]["tabId"] = json!(self.tabs[index].id.as_str());

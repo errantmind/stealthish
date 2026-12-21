@@ -9,6 +9,20 @@
 function invariant(condition) { if (!condition) process.abort(); }
 const FRAME_MS = 1000 / 60;
 const STEPS = 400;
+const TARGET_WAIT_MS = 5000;
+
+// Locator resolution and element checks share one retry budget. Do not race
+// or interrupt mouse travel, typing, key release or navigation after a click.
+function checkTargetWait(progress, NonRecoverableDOMError) {
+  const { method } = progress.metadata;
+  if (method !== 'click' && method !== 'hover' && method !== 'press' &&
+      method !== 'type' && method !== 'fill') return false;
+  const now = performance.now();
+  progress._stealthishTargetDeadline ??= now + TARGET_WAIT_MS;
+  if (now >= progress._stealthishTargetDeadline) throw new NonRecoverableDOMError('TARGET_NOT_READY');
+  return true;
+}
+
 const random = (low, high) => low + Math.random() * (high - low);
 function lognormal(median, spread) {
   const normal = Math.sqrt(-2 * Math.log(Math.max(Number.MIN_VALUE, Math.random()))) *
@@ -632,6 +646,6 @@ async function fill(element, progress, value, options, frameVisible, box) {
   if (value) await keyboard.type(progress, value, {});
   return 'done';
 }
-module.exports = { state, move, click, typingState, type, press, hold, wheel, scroll, focus, fill };
+module.exports = { state, move, click, typingState, type, press, hold, wheel, scroll, focus, fill, checkTargetWait };
 
 

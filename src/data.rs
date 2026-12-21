@@ -87,6 +87,12 @@ impl Fault {
             "ELEMENT_NOT_FOUND" => {
                 "The selector did not match an element. Refresh the controls or snapshot."
             }
+            "NATIVE_OPTION" => {
+                "This native option has no separate click target. Use arrow keys on the parent control. If its menu is open, confirm with Enter."
+            }
+            "TARGET_NOT_READY" => {
+                "The target did not become actionable. Check the current controls, visibility and any covering elements."
+            }
             "AMBIGUOUS_TARGET" => {
                 "The selector matched multiple elements. Use a single control reference."
             }
@@ -260,6 +266,8 @@ impl From<playwright_rs::Error> for Fault {
             "ELEMENT_DISABLED" => Self("ELEMENT_DISABLED"),
             "ELEMENT_READ_ONLY" => Self("ELEMENT_READ_ONLY"),
             "ELEMENT_NOT_EDITABLE" => Self("ELEMENT_NOT_EDITABLE"),
+            "NATIVE_OPTION" => Self("NATIVE_OPTION"),
+            "TARGET_NOT_READY" => Self("TARGET_NOT_READY"),
             reason if reason.starts_with("UNSUPPORTED:") => Self("UNSUPPORTED"),
             reason if reason.starts_with("strict mode violation:") => Self("AMBIGUOUS_TARGET"),
             reason

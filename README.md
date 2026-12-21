@@ -42,7 +42,9 @@ Semantic reads traverse visible content, assigned slots and open shadow roots of
 
 `controls` and `snapshot` include loaded frames, current field values, read-only and disabled states, and dropdown options. They omit password and recognized authentication-code values. Frame descendants have frame-local boxes; use their references for input. A frame with no returned contents is marked explicitly.
 
-A targeted key press focuses a native dropdown without clicking it. `[expanded=false]` means the menu is closed. After an explicit click, `[expanded]` means the menu is open: `[selected]` still describes the committed option, not a pending highlight. Use Enter to confirm or Escape to dismiss.
+The runtime brings the target tab to the foreground before input, even if that tab is already selected in the session. Reads and passive waits do not activate it. The driver stops retrying target lookup and actionability checks after five seconds (`TARGET_NOT_READY`). This retry limit does not interrupt input in progress or extend a shorter action deadline.
+
+A native option without a separate click target returns `NATIVE_OPTION`. Use the dropdown or associated input instead. Visible listbox rows remain clickable. A targeted key press focuses a native dropdown without clicking it. `[expanded=false]` means the menu is closed. After an explicit click, `[expanded]` means the menu is open: `[selected]` still describes the committed option, not a pending highlight. Use Enter to confirm or Escape to dismiss.
 
 Read-only requests can share one document observation. A new ARIA view replaces ARIA references, and a new screenshot replaces the image. Actions, navigation and frame changes invalidate the old observation. Use a scroll region’s `ref` with `interact` and `action: "scroll"` to direct wheel input.
 
