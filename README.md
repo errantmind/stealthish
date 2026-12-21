@@ -42,6 +42,8 @@ Semantic reads traverse visible content, assigned slots and open shadow roots of
 
 `controls` and `snapshot` include loaded frames, current field values, read-only and disabled states, and dropdown options. They omit password and recognized authentication-code values. Frame descendants have frame-local boxes; use their references for input. A frame with no returned contents is marked explicitly.
 
+A targeted key press focuses a native dropdown without clicking it. `[expanded=false]` means the menu is closed. After an explicit click, `[expanded]` means the menu is open: `[selected]` still describes the committed option, not a pending highlight. Use Enter to confirm or Escape to dismiss.
+
 Read-only requests can share one document observation. A new ARIA view replaces ARIA references, and a new screenshot replaces the image. Actions, navigation and frame changes invalidate the old observation. Use a scroll region’s `ref` with `interact` and `action: "scroll"` to direct wheel input.
 
 `extract` returns `data.text`, `data.format` and `data.method`. A filtered-text fallback includes `data.fallbackReason` and a warning. Use `saveOnTruncation: true` to retain the complete `.md` or `.txt` file at `data.artifact.path` when `maxChars` cuts the response. `includeHtml` saves the whole page’s raw HTML separately, not the selected section or shadow roots.
@@ -52,7 +54,7 @@ Default URL navigation waits for `DOMContentLoaded`, then uses at most three sec
 
 A completed driver timeout preserves the session. `waitAfterMs` is separate from the action deadline. An interrupted action with no driver acknowledgement closes the session. Operation errors report `effect`, `data.sessionPreserved` and, when available, `data.tabId`. Never replay uncertain input. The navigation budget uses `timeoutMs` or the configured `navigation_timeout`, plus 30 seconds for result collection. `session_status` reports these budgets in milliseconds. Search replies distinguish `truncation.sourceTruncated` (collection limits) from the returned text limit.
 
-Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. `session_status` and `tabs list` include `sitePauses`, with the original tab ID, host, reason, open/closed state and remaining server delay. Closing a tab does not release a restriction.
+Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. If popup initialization fails, the driver closes that window and reports a warning after closure. Other tabs stay available. Do not repeat the opening action automatically. `session_status` and `tabs list` include `sitePauses`, with the original tab ID, host, reason, open/closed state and remaining server delay. Closing a tab does not release a restriction.
 
 Completed downloads go to private `artifacts/<id>.download` files. Limits: 32 MiB per saved file, 60 seconds per transfer, eight transfers or uncollected receipts. A receipt includes the saved path, size, suggested name and originating `tabId` when registered. The suggested name never selects a local path. Clicks do not wait for completion. A direct attachment navigation allows 150 ms for a receipt. If `data.pendingDownloads` is nonzero, keep the session open and use `tabs list` to collect `data.downloads` across tabs, including closed ones. `session_status` does not consume receipts. Manual access returns no file metadata.
 

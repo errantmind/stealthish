@@ -250,13 +250,18 @@ impl Browser {
             }
         }
     }
-    pub async fn check_identity(&self) -> Result<()> {
+    pub async fn check_identity(&self, response: &mut Value) -> Result<()> {
         let status = self
             .identity
             .send("Stealthish.identityStatus", None)
             .await?;
         if status["result"]["configured"] != true || status["result"]["errors"] != 0 {
             return Err(Fault("IDENTITY_INVALID"));
+        }
+        if status["result"]["popupClosed"] == true {
+            response["warnings"].as_array_mut().expect("response warnings").push(
+                serde_json::json!("A new window failed initialization and was closed. The original action was not repeated."),
+            );
         }
         Ok(())
     }

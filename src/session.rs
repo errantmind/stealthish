@@ -1694,7 +1694,7 @@ impl Session {
                     out["effect"] = json!(self.effect);
                     out["data"]["downloadStarted"] = json!(true);
                     out["data"]["tabId"] = json!(self.tabs[index].id.as_str());
-                    self.browser.check_identity().await?;
+                    self.browser.check_identity(&mut out).await?;
                     return Ok(out);
                 }
                 Err(
@@ -2223,7 +2223,7 @@ impl Session {
         out["data"]["liveTabs"] = json!(self.tabs.iter().filter(|t| t.page.is_some()).count());
         out["data"]["maxTabs"] = json!(self.tabs.len());
         out["effect"] = json!(self.effect);
-        self.browser.check_identity().await?;
+        self.browser.check_identity(&mut out).await?;
         Ok(out)
     }
 }

@@ -115,7 +115,17 @@ pub fn prepare(driver: &Path) -> Result<()> {
         ),
         (
             "        const session = this._session.createChildSession(sessionId);\n        assert(targetInfo.browserContextId",
-            "        const session = this._session.createChildSession(sessionId);\n        session._stealthishTargetType = targetInfo.type;\n        session._stealthishWaiting = waitingForDebugger;\n        assert(targetInfo.browserContextId",
+            "        const session = this._session.createChildSession(sessionId);\n        session._stealthishTargetType = targetInfo.type;\n        session._stealthishWaiting = waitingForDebugger;\n        if (targetInfo.type === 'page' && targetInfo.openerId) session._stealthishPopupId = targetInfo.targetId;\n        assert(targetInfo.browserContextId",
+        ),
+        // An opener may already have closed by the time the driver looks it up.
+        // Keep the driver's parallel popup startup in that case, too.
+        (
+            "if (this._isMainFrame() && !this._crPage._opener) await Promise.all(promises2);",
+            "if (this._isMainFrame() && !this._crPage._opener && !this._client._stealthishPopupId) await Promise.all(promises2);",
+        ),
+        (
+            "        this._closed = true;\n        this._connection._sessions.delete(this._sessionId);",
+            "        this._closed = true;\n        this._connection._sessions.delete(this._sessionId);\n        if (this._stealthishRejectedPopup) {\n          this._stealthishRejectedPopup = false;\n          --this._connection._stealthishClosingPopups;\n          this._connection._stealthishPopupClosed = true;\n        }",
         ),
         (
             "        const session = parentSession.createChildSession(event.sessionId);",

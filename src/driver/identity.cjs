@@ -23,12 +23,19 @@ exports.select = payload => {
 exports.connect = connection => {
   connection._stealthishIdentity = selected;
   connection._stealthishIdentityErrors = 0;
+  connection._stealthishClosingPopups = 0;
+  connection._stealthishPopupClosed = false;
 };
 
-exports.status = connection => ({
-  configured: Boolean(connection._stealthishIdentity),
-  errors: connection._stealthishIdentityErrors || 0,
-});
+exports.status = connection => {
+  const popupClosed = connection._stealthishPopupClosed;
+  connection._stealthishPopupClosed = false;
+  return {
+    configured: Boolean(connection._stealthishIdentity),
+    errors: connection._stealthishIdentityErrors + connection._stealthishClosingPopups,
+    popupClosed,
+  };
+};
 
 exports.before = async (session, method, params, internal) => {
   if (internal) return params;
@@ -36,8 +43,7 @@ exports.before = async (session, method, params, internal) => {
   const identity = connection._stealthishIdentity;
   if (!identity || !session._stealthishTargetType) return params;
   if (method === 'Emulation.setUserAgentOverride') return { ...params, ...identity };
-  // A single promise gates every command on this target, not just debugger resume.
-  // In particular, driver Runtime.evaluate calls must not beat initial metadata.
+  // One initialization per target, shared by all commands in the startup batch.
   if (!session._stealthishIdentityReady) {
     let timer;
     const timeout = new Promise((_, reject) => {
@@ -58,10 +64,28 @@ exports.before = async (session, method, params, internal) => {
     session._stealthishIdentityReady = Promise.race([configure, timeout])
       .finally(() => clearTimeout(timer))
       .catch(error => {
-        if (!session._closed && !session._connection._closed)
+        if (session._closed || connection._closed) throw error;
+        if (session._stealthishPopupId) {
+          // Keep a failed popup blocked until the driver disposes its session.
+          // A close request alone is not proof that Chrome closed the target.
+          session._stealthishRejectedPopup = true;
+          ++connection._stealthishClosingPopups;
+          session._parentSession._sendMayFail('Target.closeTarget', { targetId: session._stealthishPopupId });
+        } else {
           connection._stealthishIdentityErrors = Math.min(32, connection._stealthishIdentityErrors + 1);
+        }
         throw error;
       });
+  }
+  // Chrome can defer a held popup's setup reply until the driver resumes it.
+  // Preserve the driver's network subscription before resume so even a fast
+  // first document gets its status and headers. Page operations still wait.
+  if (session._stealthishPopupId && session._stealthishWaiting) {
+    if (method === 'Network.enable') return params;
+    if (method === 'Runtime.runIfWaitingForDebugger') {
+      session._stealthishWaiting = false;
+      return params;
+    }
   }
   await session._stealthishIdentityReady;
   return params;

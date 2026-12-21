@@ -464,11 +464,15 @@ async function focus(element, progress, options, mode, frameVisible = true) {
   if (before.length > 65536) throw new Error('Input text limit');
   await progress.wait(mode === 'press' ? random(50, 150) : random(1000, 2000));
   if (!before.focused) {
-    const clicked = await element._click(progress, options, false, frameVisible);
-    if (clicked !== 'done') return clicked;
+    // Clicking a native select opens its picker. Arrow keys would then move a
+    // pending highlight instead of changing the value submitted by the form.
+    const select = before.tag === 'select';
+    const result = select ? await element._focus(progress, false)
+      : await element._click(progress, options, false, frameVisible);
+    if (result !== 'done') return result;
     const after = await fieldState(element, progress, mode === 'fill', frameVisible);
-    if (typeof after === 'string') throw new Error('Input target changed after click');
-    if (!after.focused && !(mode !== 'fill' && after.documentKeys)) throw new Error('Input target did not receive focus');
+    if (typeof after === 'string') throw new Error('Input target changed after focus');
+    if (!after.focused && (select || mode === 'fill' || !after.documentKeys)) throw new Error('Input target did not receive focus');
     if (mode === 'type' && after.kind === 'text' && !after.caretEnd) {
       await element._page.keyboard.press(progress, after.tag === 'input' ? 'End' : 'ControlOrMeta+End');
     }

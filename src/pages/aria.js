@@ -27,7 +27,10 @@ if (publicOptions.mode === "ai") {
         node.value = element.getAttribute("aria-valuetext") || element.getAttribute("aria-valuenow") || "";
     }
     if (ariaNode.checked === false && node.role !== "option") node.checked = false;
-    if (ariaNode.expanded === false) node.expanded = false;
+    // The live picker state is distinct from the last committed option.
+    if (element instanceof HTMLSelectElement && !element.multiple && element.size <= 1)
+      node.expanded = element.matches(":open");
+    else if (ariaNode.expanded === false) node.expanded = false;
   }
   if (publicOptions.depth) {
     const nested = ariaNode.children.length > 1 || typeof ariaNode.children[0] === "object";
