@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     data::*,
     framing::RequestReader,
+    observe::OBSERVATION_LIMIT,
     ownership::ProfileLock,
     session::{Request, Session, failed, reply},
 };
@@ -102,7 +103,21 @@ pub async fn run(
                     .unwrap_or_else(|| config.navigation_timeout_ms()).min(600_000);
                 limit_ms = limit_ms.max(navigation_ms + Request::COLLECTION_MS);
             }
-            let limit = Duration::from_millis(limit_ms);
+            // One budget for all attempts, permission checks and validation. A
+            // requested delay is separate. Never shorten navigation or input here.
+            let passive = match request.operation.as_str() {
+                "snapshot" | "screenshot" | "extract" | "session_status" | "resume" => true,
+                "tabs" => request.params["action"].as_str().unwrap_or("list") == "list",
+                "interact" => request.params["action"] == "wait",
+                _ => false,
+            };
+            let watchdog = Duration::from_millis(limit_ms);
+            let observation = OBSERVATION_LIMIT + Duration::from_millis(delay_ms);
+            let (limit, expired) = if passive && observation <= watchdog {
+                (observation, Fault("OBSERVATION_TIMEOUT"))
+            } else {
+                (watchdog, Fault("TIMEOUT"))
+            };
             session.effect = if restart {"unknown"} else {"none"};
             let operation = async {
                 if !restart {return session.execute(&request).await;}
@@ -122,7 +137,7 @@ pub async fn run(
                     Ok(result) => (result, false),
                     // Never drop an unacknowledged action and keep accepting input.
                     // Once the driver has replied, a delayed observation is safe to abandon.
-                    Err(_) => (Err(Fault("TIMEOUT")), session.effect == "unknown"),
+                    Err(_) => (Err(expired), session.effect == "unknown"),
                 },
             };
             match outcome {
@@ -134,6 +149,23 @@ pub async fn run(
                     session.failure_context(&mut response);
                     let data = &mut response["data"];
                     data["operation"] = serde_json::json!(request.operation);
+                    // No per-step logging or page contents. Only deadline failures
+                    // need a phase, including failed reads after a completed action.
+                    let phase = match fault.0 {
+                        "PAGE_UNRESPONSIVE" => Some("inspection"),
+                        "TARGET_NOT_READY" => Some("target"),
+                        "EXTRACTION_TIMEOUT" => Some("extraction"),
+                        "SNAPSHOT_TIMEOUT" => Some("snapshot"),
+                        "SCREENSHOT_TIMEOUT" => Some("screenshot"),
+                        "OBSERVATION_TIMEOUT" => Some("observation"),
+                        "TIMEOUT" if request.is_navigation() && session.effect == "unknown" => Some("navigation"),
+                        "TIMEOUT" if request.operation == "interact" && session.effect == "unknown" => Some("input"),
+                        "TIMEOUT" => Some("operation"),
+                        _ => None,
+                    };
+                    if let Some(phase) = phase {
+                        data["phase"] = serde_json::json!(phase);
+                    }
                     if let Some(action @ ("fill" | "type" | "key" | "press" | "click" | "hover" | "scroll" | "wait"
                         | "back" | "forward" | "reload" | "goto" | "new" | "close" | "select" | "list")) = request.params["action"].as_str() {
                         data["action"] = serde_json::json!(action);

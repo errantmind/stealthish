@@ -5,7 +5,10 @@ use crate::{
     config::Config,
     data::*,
     downloads::Downloads,
-    observe::{self, Observations, flag, number, string},
+    observe::{
+        self, CAPTURE_LIMIT, INSPECT_LIMIT, OBSERVATION_LIMIT, Observations, bounded, flag, number,
+        string,
+    },
     verification::{PendingSearch, Verification, is_pause},
 };
 use arrayvec::{ArrayString, ArrayVec};
@@ -22,6 +25,9 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const TITLE_LIMIT: Duration = Duration::from_millis(250);
+const LIST_TITLE_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -845,7 +851,13 @@ impl Session {
     async fn inspect(&mut self, i: usize, handback: bool) -> Result<()> {
         // One passive allowance per encounter, not per tool call. Never replay an action.
         for _ in 0..=40 {
-            let result = self.read_state(i, handback).await;
+            // Bound each renderer check, not the encounter's passive wait.
+            let result = bounded(
+                INSPECT_LIMIT,
+                "PAGE_UNRESPONSIVE",
+                self.read_state(i, handback),
+            )
+            .await;
             let fault = match result {
                 Ok(()) => {
                     if let Some(encounter) = &mut self.tabs[i].verification {
@@ -903,7 +915,6 @@ impl Session {
         self.update_popup_limits();
         self.failure_response = None;
         self.tabs[i].authentication = None;
-        self.tabs[i].document_pause = None;
         let page = self.page(i)?;
         let tab_id = self.tabs[i].id;
         // A history commit may precede the new document's execution context. Repeat only the
@@ -918,6 +929,7 @@ impl Session {
                 if self.tabs[i].verification.is_some() {
                     return Err(Fault("DOCUMENT_LOADING"));
                 }
+                self.tabs[i].document_pause = None;
                 return if handback {
                     Err(Fault("HANDOFF_NOT_READY"))
                 } else {
@@ -1028,6 +1040,8 @@ impl Session {
                 self.paused.swap_remove(index);
             }
         }
+        // A timed-out check must not release an existing document restriction.
+        self.tabs[i].document_pause = None;
         let Some(code) = code else {
             self.failure_response = None;
             return Ok(());
@@ -1055,28 +1069,42 @@ impl Session {
         // A frame can change even while capturing a pause. Retry only the read,
         // never navigation or input, and save only after the second access check.
         let page = self.page(index)?;
-        for attempt in 1..=3 {
-            self.observation_access(index, allow_document_pause).await?;
-            let obs = &mut self.tabs[index].observations;
-            let revision = obs.revision()?;
-            let captured = obs.capture(&page, params).await;
-            self.observation_access(index, allow_document_pause).await?;
-            let failure = match captured {
-                Ok((png, mut image)) if revision == self.tabs[index].observations.revision()? => {
-                    image["path"] = self.artifacts.save(&png, "png")?["path"].take();
-                    return Ok(image);
+        // Chrome may not paint a background tab. Activate before all access and
+        // geometry checks, without changing the session's selected tab. This also
+        // covers images included in verification and pause replies.
+        bounded(OBSERVATION_LIMIT, "OBSERVATION_TIMEOUT", async {
+            page.bring_to_front().await?;
+            for attempt in 1..=3 {
+                self.observation_access(index, allow_document_pause).await?;
+                let obs = &mut self.tabs[index].observations;
+                let revision = obs.revision()?;
+                let captured = bounded(
+                    CAPTURE_LIMIT,
+                    "SCREENSHOT_TIMEOUT",
+                    obs.capture(&page, params),
+                )
+                .await;
+                self.observation_access(index, allow_document_pause).await?;
+                let failure = match captured {
+                    Ok((png, mut image))
+                        if revision == self.tabs[index].observations.revision()? =>
+                    {
+                        image["path"] = self.artifacts.save(&png, "png")?["path"].take();
+                        return Ok(image);
+                    }
+                    Ok(_) => Fault("STALE_IMAGE"),
+                    Err(error) => error,
+                };
+                if attempt == 3 || !matches!(failure.0, "STALE_IMAGE" | "DOCUMENT_LOADING") {
+                    return Err(failure);
                 }
-                Ok(_) => Fault("STALE_IMAGE"),
-                Err(error) => error,
-            };
-            if attempt == 3 || !matches!(failure.0, "STALE_IMAGE" | "DOCUMENT_LOADING") {
-                return Err(failure);
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        unreachable!("the last capture must return")
+            unreachable!("the last capture must return")
+        })
+        .await
     }
-    async fn metadata(&self, i: usize) -> Result<Value> {
+    async fn metadata(&self, i: usize, title_budget: Duration) -> Result<Value> {
         let page = self.page(i)?;
         let url = page.url();
         let parsed = url::Url::parse(&url).ok();
@@ -1085,12 +1113,19 @@ impl Session {
             || self.tabs[i].response_for(&url).restriction.is_some();
         let mut data = json!({"tabId":self.tabs[i].id.as_str(),"selected":i==self.active,"paused":paused,"url":"","title":"","domain":""});
         if !paused && (url == "about:blank" || http_url(&url).is_ok()) {
-            let mut title = page.title().await?;
-            if let Some((end, _)) = title.char_indices().nth(1000) {
-                title.truncate(end);
+            // Titles are optional. A busy renderer must not hide this tab, block
+            // other tabs or turn an already completed action into a failure.
+            if !title_budget.is_zero()
+                && let Ok(Ok(mut title)) =
+                    tokio::time::timeout(title_budget.min(TITLE_LIMIT), page.title()).await
+                && page.url() == url
+            {
+                if let Some((end, _)) = title.char_indices().nth(1000) {
+                    title.truncate(end);
+                }
+                data["title"] = json!(title);
             }
             data["url"] = json!(url);
-            data["title"] = json!(title);
             data["domain"] = json!(parsed.as_ref().map(domain).unwrap_or(""));
         }
         Ok(data)
@@ -1134,9 +1169,12 @@ impl Session {
                 return Ok(());
             }
             let document = self.tabs[index].document_stamp;
-            let search: Value = page
-                .evaluate(include_str!("pages/search.js"), Some(&args))
-                .await?;
+            let search: Value = bounded(CAPTURE_LIMIT, "EXTRACTION_TIMEOUT", async {
+                Ok(page
+                    .evaluate(include_str!("pages/search.js"), Some(&args))
+                    .await?)
+            })
+            .await?;
             // A normal click or snapshot can show an intermediate page, such as
             // “Check your inbox”. Never wait for or report it as search output.
             if results_only && !matches!(search["kind"].as_str(), Some("results" | "no-results")) {
@@ -1159,7 +1197,12 @@ impl Session {
                 .as_array_mut()
                 .expect("warnings")
                 .push(json!(warning));
-            observe::readable(&page, "document", None).await?
+            bounded(
+                CAPTURE_LIMIT,
+                "EXTRACTION_TIMEOUT",
+                observe::readable(&page, "document", None),
+            )
+            .await?
         } else {
             let Value::String(text) = search["text"].take() else {
                 return Err(Fault("INVALID_OBSERVATION"));
@@ -1341,7 +1384,7 @@ impl Session {
                         }
                         // Verification completion is an observation, never another navigation.
                         out["data"]["tabId"] = json!(self.tabs[index].id.as_str());
-                        out["data"]["tab"] = self.metadata(index).await?;
+                        out["data"]["tab"] = self.metadata(index, TITLE_LIMIT).await?;
                         out["data"]["liveTabs"] =
                             json!(self.tabs.iter().filter(|t| t.page.is_some()).count());
                         out["data"]["maxTabs"] = json!(self.tabs.len());
@@ -1457,7 +1500,8 @@ impl Session {
             out["data"]["sitePauses"] = self.site_pauses();
             for (i, tab) in self.tabs.iter().enumerate() {
                 if tab.page.is_some() {
-                    let data = self.metadata(i).await?;
+                    // Status only needs the pause flags, never a live renderer.
+                    let data = self.metadata(i, Duration::ZERO).await?;
                     if data["paused"] == true {
                         out["data"]["pausedTabs"]
                             .as_array_mut()
@@ -1840,9 +1884,12 @@ impl Session {
                     let rows = &mut out["data"]["tabs"];
                     *rows = json!([]);
                     let rows = rows.as_array_mut().expect("tab list");
+                    let titles_started = std::time::Instant::now();
                     for (i, tab) in self.tabs.iter().enumerate() {
                         if tab.page.is_some() {
-                            let row = self.metadata(i).await?;
+                            let remaining =
+                                LIST_TITLE_LIMIT.saturating_sub(titles_started.elapsed());
+                            let row = self.metadata(i, remaining).await?;
                             if i == index {
                                 listed_tab = Some(row.clone());
                             }
@@ -1945,20 +1992,34 @@ impl Session {
                         let observed = async {
                             self.observation_access(index, !indexed).await?;
                             let obs = &mut self.tabs[index].observations;
-                            obs.begin(&page).await?;
-                            let captured = if indexed {
-                                obs.index(&page, view, p).await.map(Some)
-                            } else {
-                                obs.snapshot(&page, view == "controls", boxes, &mut self.scratch)
+                            let captured = bounded(CAPTURE_LIMIT, "SNAPSHOT_TIMEOUT", async {
+                                obs.begin(&page).await?;
+                                if indexed {
+                                    obs.index(&page, view, p).await.map(Some)
+                                } else {
+                                    obs.snapshot(
+                                        &page,
+                                        view == "controls",
+                                        boxes,
+                                        &mut self.scratch,
+                                    )
                                     .await
                                     .map(|reason| {
                                         cutoff = reason;
                                         None
                                     })
-                            };
+                                }
+                            })
+                            .await;
                             self.observation_access(index, !indexed).await?;
                             let result = captured?;
-                            if !self.tabs[index].observations.current(&page).await? {
+                            if !bounded(
+                                INSPECT_LIMIT,
+                                "PAGE_UNRESPONSIVE",
+                                self.tabs[index].observations.current(&page),
+                            )
+                            .await?
+                            {
                                 return Err(Fault("DOCUMENT_LOADING"));
                             }
                             Ok(result)
@@ -2016,27 +2077,34 @@ impl Session {
                         None => "document",
                     };
                     let obs = &mut self.tabs[index].observations;
-                    obs.begin(&page).await?;
-                    let selector = match (view, p.get("ref")) {
-                        ("element" | "section", Some(_)) => {
-                            Some(obs.resolve(&page, string(p, "ref", 96)?).await?)
-                        }
-                        ("document", None) => None,
-                        _ => return Err(Fault("INVALID_REQUEST")),
+                    let capture = async {
+                        obs.begin(&page).await?;
+                        let selector = match (view, p.get("ref")) {
+                            ("element" | "section", Some(_)) => {
+                                let resolve = obs.resolve(&page, string(p, "ref", 96)?);
+                                Some(bounded(INSPECT_LIMIT, "TARGET_NOT_READY", resolve).await?)
+                            }
+                            ("document", None) => None,
+                            _ => return Err(Fault("INVALID_REQUEST")),
+                        };
+                        let target = selector.as_ref().map(|s| s.as_str());
+                        let reading = observe::readable(&page, view, target).await?;
+                        let html = if flag(p, "includeHtml")? {
+                            const RAW_HTML: &str = "() => {const h=document.documentElement.outerHTML;return h.length<=2000000?'<!doctype html>\\n'+h:null;}";
+                            let html: Option<String> = page.evaluate(RAW_HTML, None::<&()>).await?;
+                            Some(html.ok_or(Fault("RAW_HTML_LIMIT"))?)
+                        } else {
+                            None
+                        };
+                        Ok((reading, html))
                     };
-                    let reading =
-                        observe::readable(&page, view, selector.as_ref().map(|s| s.as_str()))
-                            .await?;
-                    let html = if flag(p, "includeHtml")? {
-                        let html:Option<String>=page.evaluate("() => {const h=document.documentElement.outerHTML;return h.length<=2000000?'<!doctype html>\\n'+h:null;}",None::<&()>).await?;
-                        Some(html.ok_or(Fault("RAW_HTML_LIMIT"))?)
-                    } else {
-                        None
-                    };
+                    let (reading, html) =
+                        bounded(CAPTURE_LIMIT, "EXTRACTION_TIMEOUT", capture).await?;
                     self.inspect(index, false).await?;
                     let obs = &self.tabs[index].observations;
                     if document != self.tabs[index].document_stamp
-                        || !obs.same_document(&page).await?
+                        || !bounded(INSPECT_LIMIT, "PAGE_UNRESPONSIVE", obs.same_document(&page))
+                            .await?
                     {
                         return Err(Fault("DOCUMENT_LOADING"));
                     }
@@ -2044,7 +2112,7 @@ impl Session {
                     // A frame change still retires all references and coordinates.
                     if obs.same_frames()? {
                         out["data"]["observation"] = json!(obs.generation());
-                    } else if selector.is_some() {
+                    } else if view != "document" {
                         return Err(Fault("STALE_REFERENCE"));
                     }
                     out["data"]["view"] = json!(view);
@@ -2072,31 +2140,34 @@ impl Session {
                 "interact" => {
                     let visual = p.get("imageId").is_some();
                     let obs = &mut self.tabs[index].observations;
-                    if visual {
-                        obs.check_image(&page, string(p, "imageId", 64)?).await?;
-                    }
-                    if p.get("selector").is_some() && p.get("ref").is_some() {
-                        return Err(Fault("INVALID_REQUEST"));
-                    }
-                    let locator = if p.get("ref").is_some() {
-                        Some(
-                            page.locator(obs.resolve(&page, string(p, "ref", 96)?).await?.as_str()),
-                        )
-                    } else if p.get("selector").is_some() {
-                        Some(page.locator(string(p, "selector", 8192)?))
-                    } else {
-                        None
-                    };
-                    let point = if matches!(action, "click" | "hover")
-                        && (p.get("x").is_some() || p.get("y").is_some())
-                    {
-                        if locator.is_some() {
+                    let (locator, point) = bounded(INSPECT_LIMIT, "TARGET_NOT_READY", async {
+                        if visual {
+                            obs.check_image(&page, string(p, "imageId", 64)?).await?;
+                        }
+                        if p.get("selector").is_some() && p.get("ref").is_some() {
                             return Err(Fault("INVALID_REQUEST"));
                         }
-                        Some(obs.point(&page, p).await?)
-                    } else {
-                        None
-                    };
+                        let locator = if p.get("ref").is_some() {
+                            let selector = obs.resolve(&page, string(p, "ref", 96)?).await?;
+                            Some(page.locator(selector.as_str()))
+                        } else if p.get("selector").is_some() {
+                            Some(page.locator(string(p, "selector", 8192)?))
+                        } else {
+                            None
+                        };
+                        let point = if matches!(action, "click" | "hover")
+                            && (p.get("x").is_some() || p.get("y").is_some())
+                        {
+                            if locator.is_some() {
+                                return Err(Fault("INVALID_REQUEST"));
+                            }
+                            Some(obs.point(&page, p).await?)
+                        } else {
+                            None
+                        };
+                        Ok((locator, point))
+                    })
+                    .await?;
                     // Reference checks and targeted scrolling share the action budget.
                     // In the driver a zero timeout means no deadline, not time expired.
                     let budget = Duration::from_millis(self.config.action_timeout_ms());
@@ -2226,7 +2297,7 @@ impl Session {
         }
         out["data"]["tab"] = match listed_tab {
             Some(row) => row,
-            None => self.metadata(index).await?,
+            None => self.metadata(index, TITLE_LIMIT).await?,
         };
         if navigation {
             out["data"]["url"] = json!(out["data"]["tab"]["url"]);

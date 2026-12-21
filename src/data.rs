@@ -189,6 +189,15 @@ impl Fault {
             "INVALID_REQUEST" => "The request is not valid for this operation.",
             "CANCELLED" => "The operation was cancelled and was not retried.",
             "TIMEOUT" => "The operation exceeded its deadline and was not retried.",
+            "PAGE_UNRESPONSIVE" => {
+                "Chrome did not answer a page-state check within 5 seconds. Inspect the tab later."
+            }
+            "EXTRACTION_TIMEOUT" => "Text extraction exceeded its 10-second limit.",
+            "SNAPSHOT_TIMEOUT" => "Snapshot collection exceeded its 10-second limit.",
+            "SCREENSHOT_TIMEOUT" => "Image capture exceeded its 10-second limit.",
+            "OBSERVATION_TIMEOUT" => {
+                "The observation, including access checks and validation, exceeded 15 seconds."
+            }
             "HTTP_DOCUMENT_REJECTED" => {
                 "Chrome did not display the HTTP response. No request was repeated."
             }

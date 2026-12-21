@@ -167,13 +167,18 @@ fn start() -> Result<()> {
             "CI",
             "GITHUB_ACTIONS",
         ];
+        // Capture what Chrome currently displays, including fallback fonts. The
+        // pinned driver otherwise waits for document.fonts.ready before each PNG.
+        const SKIP_FONT_WAIT: &str = "PW_TEST_SCREENSHOT_NO_FONTS_READY";
         if env::var_os("PLAYWRIGHT_DRIVER_PATH").as_deref() != Some(driver.as_os_str())
+            || env::var_os(SKIP_FONT_WAIT).as_deref() != Some("1".as_ref())
             || clean.iter().any(|k| env::var_os(k).is_some())
         {
             let mut child = Command::new(env::current_exe()?);
             child
                 .args(env::args_os().skip(1))
-                .env("PLAYWRIGHT_DRIVER_PATH", driver);
+                .env("PLAYWRIGHT_DRIVER_PATH", driver)
+                .env(SKIP_FONT_WAIT, "1");
             for key in clean {
                 child.env_remove(key);
             }

@@ -9,7 +9,26 @@ use serde_json::{Value, json};
 use std::{
     fmt::Write,
     sync::{Arc, Mutex},
+    time::Duration,
 };
+
+pub(crate) const INSPECT_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const CAPTURE_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const OBSERVATION_LIMIT: Duration = Duration::from_secs(15);
+
+// Only passive reads may be abandoned. In particular, do not wrap native
+// input here: the driver must acknowledge it and release any held keys first.
+pub(crate) async fn bounded<T>(
+    limit: Duration,
+    failure: &'static str,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    assert!(!limit.is_zero() && limit <= OBSERVATION_LIMIT);
+    match tokio::time::timeout(limit, read).await {
+        Err(_) | Ok(Err(Fault("TIMEOUT"))) => Err(Fault(failure)),
+        Ok(result) => result,
+    }
+}
 
 pub fn number(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     match p.get(key) {
@@ -213,7 +232,10 @@ impl Observations {
                 AriaSnapshotOptions::default()
                     .mode(AriaSnapshotMode::Ai)
                     .depth(DEPTH as i32)
-                    .timeout(page.default_timeout_ms())
+                    .timeout(
+                        page.default_timeout_ms()
+                            .min(CAPTURE_LIMIT.as_millis() as f64),
+                    )
                     .boxes(boxes),
             )
             .await
@@ -419,7 +441,7 @@ impl Observations {
             .caret(Caret::Initial)
             .animations(Animations::Allow)
             .full_page(full)
-            .timeout(10000.0);
+            .timeout(CAPTURE_LIMIT.as_millis() as f64);
         if full && get(6)? * get(7)? > 40_000_000.0 {
             return Err(Fault("CONTENT_LIMIT"));
         }
