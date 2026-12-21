@@ -79,6 +79,41 @@ impl Fault {
                 "This encounter is no longer active on this tab. No input was sent."
             }
             "UNSUPPORTED" => "This input operation is not supported. No retry was made.",
+            "ELEMENT_DISABLED" => "The field is disabled. Check its state before entering text.",
+            "ELEMENT_READ_ONLY" => "The field is read-only. Choose an editable field.",
+            "ELEMENT_NOT_EDITABLE" => {
+                "The target does not accept fill. Use an editable field or keyboard controls."
+            }
+            "ELEMENT_NOT_FOUND" => {
+                "The selector did not match an element. Refresh the controls or snapshot."
+            }
+            "AMBIGUOUS_TARGET" => {
+                "The selector matched multiple elements. Use a single control reference."
+            }
+            "INVALID_SELECTOR" => {
+                "The selector is invalid. Use a current reference or correct the selector."
+            }
+            "INPUT_FOCUS_LOST" => {
+                "The target changed or did not keep focus. Inspect the current field before continuing."
+            }
+            "INVALID_FIELD_VALUE" => "The value is not valid for this field type or range.",
+            "INVALID_KEY" => "The driver did not recognize that key. Check the key name.",
+            "NAVIGATION_FAILED" => {
+                "Chrome could not load the destination. Check the URL and connection."
+            }
+            "TAB_CLOSED" => "The browser target closed. List tabs to find an open page.",
+            "DRIVER_DISCONNECTED" => {
+                "The browser driver disconnected. Check the session before continuing."
+            }
+            "BROWSER_START_FAILED" => {
+                "The browser process could not start. Check the selected installation."
+            }
+            "BROWSER_ERROR" => {
+                "The browser driver returned an unclassified error. Inspect the tab before continuing."
+            }
+            "INVALID_OBSERVATION" => {
+                "The browser returned an invalid observation. Check the current tab with a different view."
+            }
             "RATE_LIMITED" => {
                 "The site rate-limited this request. Do not repeat it. Other sites remain available."
             }
@@ -191,18 +226,60 @@ impl From<serde_json::Error> for Fault {
 }
 impl From<playwright_rs::Error> for Fault {
     fn from(error: playwright_rs::Error) -> Self {
-        match error {
-            playwright_rs::Error::Timeout(_) | playwright_rs::Error::NavigationTimeout { .. } => {
-                Self("TIMEOUT")
+        use playwright_rs::Error;
+        let mut cause = &error;
+        for _ in 0..8 {
+            let Error::Context(_, inner) = cause else {
+                break;
+            };
+            cause = inner;
+        }
+        let message = match cause {
+            Error::Timeout(_) | Error::NavigationTimeout { .. } => return Self("TIMEOUT"),
+            Error::TargetClosed { .. } => return Self("TAB_CLOSED"),
+            Error::ServerNotFound
+            | Error::DriverMisconfigured(_)
+            | Error::LaunchFailed(_)
+            | Error::BrowserNotInstalled { .. } => {
+                return Self("BROWSER_START_FAILED");
             }
-            playwright_rs::Error::TargetClosed { .. } => Self("TAB_CLOSED"),
-            playwright_rs::Error::LaunchFailed(_) => Self("BROWSER_START_FAILED"),
-            playwright_rs::Error::ProtocolError(ref message)
-            | playwright_rs::Error::ServerError(ref message)
-                if message.contains("UNSUPPORTED:") =>
+            Error::ConnectionFailed(_) | Error::ChannelClosed | Error::TransportError(_) => {
+                return Self("DRIVER_DISCONNECTED");
+            }
+            Error::ElementNotFound(_) => return Self("ELEMENT_NOT_FOUND"),
+            Error::InvalidArgument(_) => return Self("INVALID_REQUEST"),
+            Error::ProtocolError(message) | Error::ServerError(message) => message,
+            _ => return Self("BROWSER_ERROR"),
+        };
+        // The driver appends stack traces, selector text and sometimes input values.
+        // Translate known first-line causes. Never echo arbitrary driver or page text.
+        let line = message.lines().next().unwrap_or_default().trim();
+        let line = line.split(" [selector: ").next().expect("first segment");
+        let reason = line.strip_prefix("Error: ").unwrap_or(line);
+        match reason {
+            "ELEMENT_DISABLED" => Self("ELEMENT_DISABLED"),
+            "ELEMENT_READ_ONLY" => Self("ELEMENT_READ_ONLY"),
+            "ELEMENT_NOT_EDITABLE" => Self("ELEMENT_NOT_EDITABLE"),
+            reason if reason.starts_with("UNSUPPORTED:") => Self("UNSUPPORTED"),
+            reason if reason.starts_with("strict mode violation:") => Self("AMBIGUOUS_TARGET"),
+            reason
+                if reason.starts_with("Selector ")
+                    && reason.ends_with("does not match any element") =>
             {
-                Self("UNSUPPORTED")
+                Self("ELEMENT_NOT_FOUND")
             }
+            reason
+                if reason.starts_with("Unknown engine ")
+                    || reason.contains("while parsing css selector") =>
+            {
+                Self("INVALID_SELECTOR")
+            }
+            reason if reason.starts_with("Input target ") => Self("INPUT_FOCUS_LOST"),
+            reason if reason.starts_with("Unknown key:") => Self("INVALID_KEY"),
+            "Invalid slider value or bounds"
+            | "Unsupported field or malformed native date/time value"
+            | "Cannot type text into input[type=number]" => Self("INVALID_FIELD_VALUE"),
+            reason if reason.starts_with("net::ERR_") => Self("NAVIGATION_FAILED"),
             _ => Self("BROWSER_ERROR"),
         }
     }

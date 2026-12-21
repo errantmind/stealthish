@@ -16,6 +16,12 @@ pub fn prepare(driver: &Path) -> Result<()> {
     // Exact, version-checked changes at the existing driver's ownership points.
     // Do not attach a second controller to Chrome's target tree.
     const PATCHES: &[(&str, &str)] = &[
+        // A zero depth means unlimited to the renderer. Do not reset the depth
+        // budget at a frame boundary when requesting a bounded tree.
+        (
+            "    const frameRootSelector = `aria-ref=${ref}",
+            "    if (childDepth !== void 0 && childDepth <= 0) return [];\n    const frameRootSelector = `aria-ref=${ref}",
+        ),
         // Try native wheel input before the driver's existing clipping fallback.
         // Keep explicit scroll=none, actionability, hit testing and retry ownership.
         (
@@ -126,6 +132,17 @@ pub fn prepare(driver: &Path) -> Result<()> {
         }
         source = source.replacen(before, after, 1);
     }
+    // The driver embeds its utility-world renderer in a single-quoted JS string.
+    // Add field state where the element is available, including in child frames.
+    let anchor = "    const singleTextChild = ariaNode.children.length";
+    if source.matches(anchor).count() != 1 {
+        return Err(Fault("INCOMPATIBLE_DRIVER"));
+    }
+    let fields = serde_json::to_string(include_str!("pages/aria.js"))?.replace('\'', "\\'");
+    source.insert_str(
+        source.find(anchor).expect("verified ARIA anchor"),
+        &fields[1..fields.len() - 1],
+    );
     // The Rust binding omits Patchright's isolatedContext parameter. Make the
     // driver's frame-dispatch default explicit; retain trusted Store WebUI access.
     let before = "world: params2.isolatedContext ? \"utility\" : \"main\"";

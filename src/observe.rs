@@ -1,6 +1,6 @@
 //! Bounded observations and their lifetimes. No arbitrary page scripts on the wire.
 use crate::data::*;
-use arrayvec::ArrayString;
+use arrayvec::{ArrayString, ArrayVec};
 use playwright_rs::{
     Animations, Caret, Page, Scale, ScreenshotClip, ScreenshotOptions,
     protocol::{AriaSnapshotMode, AriaSnapshotOptions},
@@ -31,6 +31,94 @@ pub fn string<'a>(p: &'a Value, key: &str, max: usize) -> Result<&'a str> {
         .as_str()
         .filter(|s| s.len() <= max && !s.contains('\0'))
         .ok_or(Fault("INVALID_REQUEST"))
+}
+
+// Keep JSON escaping for page-provided strings, and never grow the session's
+// scratch buffer. A row that does not fit is discarded with its reference.
+struct AriaText<'a>(&'a mut String);
+impl Write for AriaText<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > FULL_TEXT_BYTES - self.0.len() {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+impl AriaText<'_> {
+    fn row(&mut self, node: &Value, role: &str, depth: usize, reference: &str) -> std::fmt::Result {
+        write!(self, "{:width$}- {role}", "", width = depth * 2)?;
+        if node.is_string() {
+            return writeln!(self, ": {node}");
+        }
+        if let Some(name) = node.get("name") {
+            write!(self, " {name}")?;
+        }
+        for key in [
+            "checked",
+            "disabled",
+            "readOnly",
+            "expanded",
+            "active",
+            "invalid",
+            "level",
+            "pressed",
+            "selected",
+            "ariaHidden",
+        ] {
+            if let Some(value) = node.get(key) {
+                let label = match key {
+                    "readOnly" => "readonly",
+                    "ariaHidden" => "aria-hidden",
+                    other => other,
+                };
+                if value == true {
+                    write!(self, " [{label}]")?;
+                } else if let Some(state) = value.as_str() {
+                    write!(self, " [{label}={state}]")?;
+                } else {
+                    write!(self, " [{label}={value}]")?;
+                }
+            }
+        }
+        if !reference.is_empty() {
+            write!(self, " [ref={reference}]")?;
+        }
+        if node["cursor"] == "pointer" {
+            self.write_str(" [cursor=pointer]")?;
+        }
+        if let Some(rect) = node.get("box") {
+            write!(
+                self,
+                " [box={},{},{},{}]",
+                rect["x"], rect["y"], rect["width"], rect["height"]
+            )?;
+        }
+        if role == "iframe" {
+            if !node["children"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                self.write_str(" [no frame content returned]")?;
+            } else if node.get("box").is_some() {
+                self.write_str(" [child boxes frame-local]")?;
+            }
+            // The parent document's fallback text is not the loaded frame.
+            return self.write_char('\n');
+        }
+        if node["redacted"] == true {
+            return self.write_str(" [value omitted]\n");
+        }
+        for key in ["placeholder", "value", "url"] {
+            if let Some(value) = node.get(key) {
+                write!(self, " [{key}={value}]")?;
+            }
+        }
+        if let Some(text) = node.get("text") {
+            write!(self, ": {text}")?;
+        }
+        self.write_char('\n')
+    }
 }
 
 pub struct Observations {
@@ -115,149 +203,114 @@ impl Observations {
         self.references.clear();
         buffer.clear();
         self.nonce = identifier()?;
-        let text = page
-            .aria_snapshot(
+        // The binding's page shorthand hardcodes `body`. Select only direct
+        // document roots to include legacy framesets without matching nested ones.
+        // Leave room for the protocol envelope under serde_json's nesting limit.
+        const DEPTH: usize = 48;
+        let tree = page
+            .locator("html > body, html > frameset")
+            .aria_snapshot_json(
                 AriaSnapshotOptions::default()
                     .mode(AriaSnapshotMode::Ai)
+                    .depth(DEPTH as i32)
+                    .timeout(page.default_timeout_ms())
                     .boxes(boxes),
             )
             .await
             .map_err(snapshot_fault)?;
-        let mut redact = None;
-        let mut remaining = FULL_TEXT_BYTES;
-        for (index, line) in text.lines().enumerate() {
-            if index >= 120_000 {
-                return Ok(Some("ARIA collection reached the 120,000-line limit."));
+        let roots = tree.as_array().ok_or(Fault("INVALID_OBSERVATION"))?;
+        let mut stack = ArrayVec::<_, { DEPTH + 1 }>::new();
+        stack.push(roots.iter());
+        let mut cutoff = None;
+        let mut visited = 0_u32;
+        assert!(buffer.capacity() >= FULL_TEXT_BYTES);
+        // Each pass visits a node or pops a previously entered child list.
+        for _ in 0..=240_001 {
+            let Some(nodes) = stack.last_mut() else {
+                return Ok(cutoff);
+            };
+            let Some(node) = nodes.next() else {
+                stack.pop();
+                continue;
+            };
+            visited += 1;
+            if visited > 120_000 {
+                return Ok(Some("ARIA collection reached the 120,000-node limit."));
             }
-            if line.len() >= remaining {
-                return Ok(Some("ARIA collection reached the 8 MB source limit."));
+            let role = if node.is_string() {
+                "text"
+            } else {
+                node["role"].as_str().ok_or(Fault("INVALID_OBSERVATION"))?
+            };
+            let depth = stack.len() - 1;
+            // Walk child frames even when the iframe has its own fallback text.
+            if node["depthLimited"] == true {
+                cutoff = Some("ARIA collection reached the nesting limit.");
             }
-            remaining -= line.len() + 1;
-            let leading = line.len() - line.trim_start().len();
-            let node = line.trim_start();
-            if redact.is_some_and(|indent| leading <= indent) {
-                redact = None;
+            if let Some(children) = node["children"].as_array()
+                && !children.is_empty()
+                && node["redacted"] != true
+                && stack.try_push(children.iter()).is_err()
+            {
+                cutoff = Some("ARIA collection reached the nesting limit.");
             }
-            let role = node
-                .strip_prefix("- ")
-                .and_then(|s| s.split([' ', ':']).next())
-                .unwrap_or("");
-            let value_field = matches!(role, "textbox" | "searchbox" | "spinbutton" | "combobox");
             if controls
-                && (redact.is_some()
-                    || !(value_field
-                        || matches!(
-                            role,
-                            "button"
-                                | "link"
-                                | "checkbox"
-                                | "radio"
-                                | "switch"
-                                | "tab"
-                                | "slider"
-                                | "listbox"
-                                | "option"
-                                | "menuitem"
-                                | "menuitemcheckbox"
-                                | "menuitemradio"
-                                | "treeitem"
-                                | "scrollbar"
-                                | "summary"
-                        )
-                        || node.contains("[cursor=pointer]")
-                        || node.contains("[expanded")))
+                && !matches!(
+                    role,
+                    "textbox"
+                        | "searchbox"
+                        | "spinbutton"
+                        | "combobox"
+                        | "button"
+                        | "link"
+                        | "checkbox"
+                        | "radio"
+                        | "switch"
+                        | "tab"
+                        | "slider"
+                        | "listbox"
+                        | "option"
+                        | "menuitem"
+                        | "menuitemcheckbox"
+                        | "menuitemradio"
+                        | "treeitem"
+                        | "scrollbar"
+                        | "summary"
+                        | "iframe"
+                )
+                && node["cursor"] != "pointer"
+                && node.get("expanded").is_none()
+                && node.get("value").is_none()
+                && node["redacted"] != true
             {
                 continue;
             }
-            let line_start = buffer.len();
-            let previous_refs = self.references.len();
-            if line_start + line.len() + 20 > FULL_TEXT_BYTES {
+            let mut reference = ArrayString::<40>::new();
+            let raw = node["ref"].as_str();
+            if let Some(raw) = raw {
+                if raw.is_empty()
+                    || raw.len() > 48
+                    || !raw.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return Err(Fault("INVALID_OBSERVATION"));
+                }
+                if self.references.len() == self.references.capacity() {
+                    return Ok(Some("ARIA collection reached the 8,192-reference limit."));
+                }
+                write!(reference, "{}.{}", self.nonce, self.references.len())
+                    .expect("bounded reference");
+            }
+            let start = buffer.len();
+            if AriaText(buffer).row(node, role, depth, &reference).is_err() {
+                buffer.truncate(start);
                 return Ok(Some("ARIA collection reached the 8 MB output limit."));
             }
-            if redact.is_some() {
-                buffer.push_str(&line[..leading]);
-                buffer.push_str("- [value omitted]\n");
-                continue;
-            }
-            if value_field {
-                redact = Some(leading);
-            }
-            // Only unquoted node metadata can contain a real reference. Colons
-            // in labels such as "Step 1: Email" must not hide the field's ref.
-            let bytes = line.as_bytes();
-            let (mut quoted, mut escaped) = (false, false);
-            let (mut start, mut end) = (0, line.len());
-            let mut hidden = false;
-            for (at, byte) in bytes.iter().copied().enumerate() {
-                if at < start {
-                    continue;
-                }
-                if quoted {
-                    if escaped {
-                        escaped = false;
-                    } else if byte == b'\\' {
-                        escaped = true;
-                    } else if byte == b'"' {
-                        quoted = false;
-                    }
-                    continue;
-                }
-                if byte == b'"' {
-                    quoted = true;
-                    continue;
-                }
-                if byte == b':' && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace) {
-                    if value_field {
-                        end = at + 1;
-                        hidden = true;
-                    }
-                    break;
-                }
-                if byte != b'[' || !bytes[at..].starts_with(b"[ref=") {
-                    continue;
-                }
-                let raw_start = at + 5;
-                let Some(length) = bytes[raw_start..].iter().take(49).position(|b| *b == b']')
-                else {
-                    continue;
-                };
-                let raw = &line[raw_start..raw_start + length];
-                if raw.is_empty()
-                    || !raw
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                {
-                    continue;
-                }
-                // Keep only whole lines with resolvable references, including when
-                // the document exceeds the reference table before the text budget.
-                if self.references.len() == self.references.capacity()
-                    || buffer.len() + line.len() - start + 64 > FULL_TEXT_BYTES
-                {
-                    let reason = if self.references.len() == self.references.capacity() {
-                        "ARIA collection reached the 8,192-reference limit."
-                    } else {
-                        "ARIA collection reached the 8 MB output limit."
-                    };
-                    buffer.truncate(line_start);
-                    self.references.truncate(previous_refs);
-                    return Ok(Some(reason));
-                }
+            if let Some(raw) = raw {
                 self.references
-                    .push(ArrayString::from(raw).expect("bounded reference"));
-                buffer.push_str(&line[start..at]);
-                write!(buffer, "[ref={}.{}]", self.nonce, self.references.len() - 1)
-                    .expect("string write");
-                start = raw_start + length + 1;
+                    .push(ArrayString::from(raw).expect("validated reference"));
             }
-            assert!(buffer.len() + end - start + 20 <= FULL_TEXT_BYTES);
-            buffer.push_str(&line[start..end]);
-            if hidden {
-                buffer.push_str(" [value omitted]");
-            }
-            buffer.push('\n');
         }
-        Ok(None)
+        unreachable!("bounded ARIA traversal must finish or report a limit")
     }
     pub async fn resolve(&self, page: &Page, id: &str) -> Result<ArrayString<64>> {
         let (generation, index) = id.split_once('.').ok_or(Fault("STALE_REFERENCE"))?;

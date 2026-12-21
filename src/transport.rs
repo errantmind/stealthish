@@ -93,15 +93,16 @@ pub async fn run(
                 emit(&mut output, &failed(&request.id, Fault("INVALID_REQUEST"), "none"))?;
                 continue;
             }
-            // Reserve collection time after either the configured or the per-call navigation deadline.
-            let action = Duration::from_secs_f64(config.action_timeout);
-            let limit = if request.is_navigation() {
+            // The driver owns the action deadline. The watchdog must also allow the
+            // requested passive wait and time for the driver to clean up and reply.
+            let delay_ms = request.params["waitAfterMs"].as_u64().unwrap_or(0).min(30_000);
+            let mut limit_ms = config.action_timeout_ms() + delay_ms + 5_000;
+            if request.is_navigation() {
                 let navigation_ms = request.params["timeoutMs"].as_u64()
                     .unwrap_or_else(|| config.navigation_timeout_ms()).min(600_000);
-                action.max(Duration::from_millis(navigation_ms + Request::COLLECTION_MS))
-            } else {
-                action
-            };
+                limit_ms = limit_ms.max(navigation_ms + Request::COLLECTION_MS);
+            }
+            let limit = Duration::from_millis(limit_ms);
             session.effect = if restart {"unknown"} else {"none"};
             let operation = async {
                 if !restart {return session.execute(&request).await;}
@@ -119,18 +120,27 @@ pub async fn run(
                 },
                 result = tokio::time::timeout(limit, operation) => match result {
                     Ok(result) => (result, false),
-                    Err(_) => (Err(Fault("TIMEOUT")), true),
+                    // Never drop an unacknowledged action and keep accepting input.
+                    // Once the driver has replied, a delayed observation is safe to abandon.
+                    Err(_) => (Err(Fault("TIMEOUT")), session.effect == "unknown"),
                 },
             };
             match outcome {
                 Ok(response) => emit(&mut output, &response)?,
                 Err(fault) => {
+                    let closing = restart || interrupted || fault.0 == "DRIVER_DISCONNECTED"
+                        || session.browser.context.is_closed();
                     let mut response = failed(&request.id, fault, session.effect);
                     session.failure_context(&mut response);
+                    let data = &mut response["data"];
+                    data["operation"] = serde_json::json!(request.operation);
+                    if let Some(action @ ("fill" | "type" | "key" | "press" | "click" | "hover" | "scroll" | "wait"
+                        | "back" | "forward" | "reload" | "goto" | "new" | "close" | "select" | "list")) = request.params["action"].as_str() {
+                        data["action"] = serde_json::json!(action);
+                    }
+                    data["sessionPreserved"] = serde_json::json!(!closing);
                     emit(&mut output, &response)?;
-                    // A completed driver timeout is recoverable. A dropped in-flight operation
-                    // is not: close the context so it cannot continue input after cancellation.
-                    if restart || interrupted {return Ok(());}
+                    if closing {return Ok(());}
                 }
             }
         }

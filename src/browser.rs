@@ -226,7 +226,7 @@ impl Browser {
                 }
             }
             context
-                .set_default_timeout(config.action_timeout * 1000.0)
+                .set_default_timeout(config.action_timeout_ms() as f64)
                 .await;
             context
                 .set_default_navigation_timeout(config.navigation_timeout * 1000.0)

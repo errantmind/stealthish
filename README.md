@@ -40,6 +40,8 @@ The CLI and Rust client separate actions from observations. Send `navigate` or `
 
 Semantic reads traverse visible content, assigned slots and open shadow roots of the top document. `incomplete` describes coverage, not page readiness. An index can report `limit` with partial counts and matches. `nextOffset` pages through collected entries only. ARIA stops at a complete line and sets `truncation.sourceTruncated` if collection reaches a limit. Zero headings is valid. Use ARIA or the viewport for frames and controls. No read opens collapsed controls or scrolls to collect content.
 
+`controls` and `snapshot` include loaded frames, current field values, read-only and disabled states, and dropdown options. They omit password and recognized authentication-code values. Frame descendants have frame-local boxes; use their references for input. A frame with no returned contents is marked explicitly.
+
 Read-only requests can share one document observation. A new ARIA view replaces ARIA references, and a new screenshot replaces the image. Actions, navigation and frame changes invalidate the old observation. Use a scroll region’s `ref` with `interact` and `action: "scroll"` to direct wheel input.
 
 `extract` returns `data.text`, `data.format` and `data.method`. A filtered-text fallback includes `data.fallbackReason` and a warning. Use `saveOnTruncation: true` to retain the complete `.md` or `.txt` file at `data.artifact.path` when `maxChars` cuts the response. `includeHtml` saves the whole page’s raw HTML separately, not the selected section or shadow roots.
@@ -48,7 +50,7 @@ Read-only requests can share one document observation. A new ARIA view replaces 
 
 Default URL navigation waits for `DOMContentLoaded`, then uses at most three seconds of the remaining navigation budget. `data.readiness.state` reports `quiet`, `replaced` or `unsettled`. Quiet means the document reached `complete` and 500 ms passed without changes to text or child nodes or a resource finishing. It does not guarantee that an app has all its data. A 401 gets one passive recheck for a replacement document. Observe the current tab again if needed. Explicit `waitUntil` skips the extra wait. Search uses its own result checks.
 
-A completed driver timeout preserves the session. An interrupted operation whose completion is unknown closes it. The navigation budget uses `timeoutMs` or the configured `navigation_timeout`, plus 30 seconds for result collection. `session_status` reports these budgets in milliseconds. Search replies distinguish `truncation.sourceTruncated` (collection limits) from the returned text limit.
+A completed driver timeout preserves the session. `waitAfterMs` is separate from the action deadline. An interrupted action with no driver acknowledgement closes the session. Operation errors report `effect`, `data.sessionPreserved` and, when available, `data.tabId`. Never replay uncertain input. The navigation budget uses `timeoutMs` or the configured `navigation_timeout`, plus 30 seconds for result collection. `session_status` reports these budgets in milliseconds. Search replies distinguish `truncation.sourceTruncated` (collection limits) from the returned text limit.
 
 Read operations update tab recency without changing selection. Popup limits apply as popups arrive; LRU eviction preserves the selected and currently inspected pages. `session_status` and `tabs list` include `sitePauses`, with the original tab ID, host, reason, open/closed state and remaining server delay. Closing a tab does not release a restriction.
 

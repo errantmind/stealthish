@@ -9,7 +9,10 @@ use crate::{
     verification::{PendingSearch, Verification, is_pause},
 };
 use arrayvec::{ArrayString, ArrayVec};
-use playwright_rs::{GotoOptions, Page, WaitUntil, server::channel_owner::ChannelOwner};
+use playwright_rs::{
+    ClickOptions, FillOptions, GotoOptions, HoverOptions, Page, PressOptions, WaitUntil,
+    server::channel_owner::ChannelOwner,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -382,14 +385,16 @@ impl Session {
         Ok(())
     }
     pub fn failure_context(&self, result: &mut Value) {
-        if !self.config.headless
-            || (result["status"] != "paused" && result["code"] != "HTTP_DOCUMENT_REJECTED")
-        {
+        if !self.config.headless {
             return;
         }
+        let restricted = result["status"] == "paused" || result["code"] == "HTTP_DOCUMENT_REJECTED";
         if let Some(index) = self.inspected {
             let tab = &self.tabs[index];
             result["data"]["tabId"] = json!(tab.id.as_str());
+            if !restricted {
+                return;
+            }
             if tab.document_pause.is_some() || self.paused.iter().any(|p| p.tab_id == tab.id) {
                 result["data"]["manualPauseRecheck"] = json!(true);
             }
@@ -406,7 +411,7 @@ impl Session {
                 );
             }
         }
-        if let Some(response) = self.failure_response {
+        if restricted && let Some(response) = self.failure_response {
             // A closed or evicted tab no longer has a live slot. Its ID is still the
             // operator's handle for the restriction, including any unexpired Retry-After.
             if self.inspected.is_none()
@@ -1217,6 +1222,19 @@ impl Session {
         let mut out = match result {
             Ok(out) => out,
             Err(fault) if is_pause(fault) => failed(&r.id, fault, self.effect),
+            Err(
+                fault @ Fault(
+                    "ELEMENT_DISABLED"
+                    | "ELEMENT_READ_ONLY"
+                    | "ELEMENT_NOT_EDITABLE"
+                    | "AMBIGUOUS_TARGET"
+                    | "INVALID_SELECTOR",
+                ),
+            ) if r.operation == "interact" && self.effect == "unknown" => {
+                // Only driver preconditions checked before the first input may claim no effect.
+                self.effect = "none";
+                return Err(fault);
+            }
             Err(fault) => return Err(fault),
         };
         if !self.config.headless {
@@ -1420,7 +1438,7 @@ impl Session {
             "running": !self.browser.context.is_closed(),
             "mode": if self.config.headless { "headless" } else { "headed" },
             "release": self.config.release, "appVersion": VERSION,
-            "actionTimeoutMs": (self.config.action_timeout * 1000.0).ceil() as u64,
+            "actionTimeoutMs": self.config.action_timeout_ms(),
             "navigationTimeoutMs": self.config.navigation_timeout_ms(),
             "collectionTimeoutMs": Request::COLLECTION_MS,
             "capabilities": {
@@ -1451,6 +1469,7 @@ impl Session {
         Ok(out)
     }
     async fn perform(&mut self, r: &Request) -> Result<Value> {
+        let started = std::time::Instant::now();
         self.effect = "none";
         self.inspected = None;
         self.failure_response = None;
@@ -1651,6 +1670,7 @@ impl Session {
             if revision == u64::MAX {
                 return Err(Fault("SESSION_LIMIT"));
             }
+            self.inspected = Some(index);
             self.effect = "unknown";
             let started = std::time::Instant::now();
             let navigation = match action {
@@ -2064,6 +2084,17 @@ impl Session {
                     } else {
                         None
                     };
+                    // Reference checks and targeted scrolling share the action budget.
+                    // In the driver a zero timeout means no deadline, not time expired.
+                    let budget = Duration::from_millis(self.config.action_timeout_ms());
+                    let remaining_ms = || {
+                        let remaining = budget.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Err(Fault("TIMEOUT"));
+                        }
+                        Ok((remaining.as_secs_f64() * 1000.0).ceil())
+                    };
+                    let timeout = remaining_ms()?;
                     obs.invalidate();
                     if verifying && action != "wait" {
                         let encounter = self.tabs[index]
@@ -2073,25 +2104,63 @@ impl Session {
                         encounter.actions =
                             encounter.actions.checked_add(1).expect("bounded actions");
                     }
+                    // The binding's raw input helpers omit the timeout; sequential type
+                    // hardcodes its own. Use the same driver commands with an explicit
+                    // deadline so that the driver can stop and release held input first.
                     self.effect = "unknown";
                     match (action, locator, point) {
-                        ("click", Some(loc), _) => loc.click(None).await?,
-                        ("hover", Some(loc), _) => loc.hover(None).await?,
-                        ("click", _, Some((x, y))) => page.mouse().click(x, y, None).await?,
-                        ("hover", _, Some((x, y))) => page.mouse().move_to(x, y, None).await?,
-                        ("fill", Some(loc), _) => loc.fill(string(p, "text", 65536)?, None).await?,
-                        ("type", Some(loc), _) => {
-                            loc.press_sequentially(string(p, "text", 65536)?, None)
+                        ("click", Some(loc), _) => {
+                            loc.click(ClickOptions::builder().timeout(timeout).build())
                                 .await?
+                        }
+                        ("hover", Some(loc), _) => {
+                            loc.hover(HoverOptions::builder().timeout(timeout).build())
+                                .await?
+                        }
+                        ("click" | "hover", _, Some((x, y))) => {
+                            let method = if action == "click" {
+                                "mouseClick"
+                            } else {
+                                "mouseMove"
+                            };
+                            page.channel()
+                                .send_no_result(method, json!({"x":x,"y":y,"timeout":timeout}))
+                                .await?;
+                        }
+                        ("fill", Some(loc), _) => {
+                            loc.fill(
+                                string(p, "text", 65536)?,
+                                FillOptions::builder().timeout(timeout).build(),
+                            )
+                            .await?
+                        }
+                        ("type", Some(loc), _) => {
+                            page.main_frame().await?.channel().send_no_result("type", json!({
+                                "selector":loc.selector(), "strict":true, "text":string(p, "text", 65536)?, "timeout":timeout
+                            })).await?;
                         }
                         ("type", None, _) if visual => {
-                            page.keyboard()
-                                .type_text(string(p, "text", 65536)?, None)
-                                .await?
+                            page.channel()
+                                .send_no_result(
+                                    "keyboardType",
+                                    json!({"text":string(p, "text", 65536)?,"timeout":timeout}),
+                                )
+                                .await?;
                         }
-                        ("press", Some(loc), _) => loc.press(string(p, "key", 128)?, None).await?,
+                        ("press", Some(loc), _) => {
+                            loc.press(
+                                string(p, "key", 128)?,
+                                PressOptions::builder().timeout(timeout).build(),
+                            )
+                            .await?
+                        }
                         ("key", _, _) => {
-                            page.keyboard().press(string(p, "key", 128)?, None).await?
+                            page.channel()
+                                .send_no_result(
+                                    "keyboardPress",
+                                    json!({"key":string(p, "key", 128)?,"timeout":timeout}),
+                                )
+                                .await?;
                         }
                         ("scroll", region, _) => {
                             let delta = |k: &str| {
@@ -2101,9 +2170,17 @@ impl Session {
                             };
                             let (x, y) = (delta("x")?, delta("y")?);
                             if let Some(region) = region {
-                                region.hover(None).await?;
+                                region
+                                    .hover(HoverOptions::builder().timeout(timeout).build())
+                                    .await?;
                             }
-                            page.mouse().wheel(x, y).await?;
+                            let timeout = remaining_ms()?;
+                            page.channel()
+                                .send_no_result(
+                                    "mouseWheel",
+                                    json!({"deltaX":x,"deltaY":y,"timeout":timeout}),
+                                )
+                                .await?;
                         }
                         ("wait", _, _) => (),
                         _ => return Err(Fault("INVALID_REQUEST")),

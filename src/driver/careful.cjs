@@ -362,12 +362,22 @@ const DATE_PATTERNS = {
 // Inspect through the existing utility world; never set the field value or its
 // selection from script. Handle identity, frame routing and shadow roots stay in
 // the driver. Return lengths, not field contents, to the motor layer.
-async function fieldState(element, progress, requireEditable, frameVisible = true) {
+async function fieldState(element, progress, requireEditable, frameVisible = true, beforeEntry = false) {
   return await progress.race(element.evaluateInUtility(async ([injected, node, options]) => {
     const target = injected.retarget(node, 'follow-label');
     if (!target || !target.isConnected) return 'error:notconnected';
     const tag = target.nodeName.toLowerCase();
     const inputType = tag === 'input' ? target.type.toLowerCase() : '';
+    // A known field restriction is not a transient visibility problem. Only the
+    // initial check, before focus or typing, can guarantee that no input was sent.
+    if (options.beforeEntry) {
+      if (injected.elementState(target, 'disabled').matches)
+        throw injected.createStacklessError('ELEMENT_DISABLED');
+      if (target.readOnly === true || target.getAttribute('aria-readonly') === 'true')
+        throw injected.createStacklessError('ELEMENT_READ_ONLY');
+      if (options.requireEditable && tag !== 'input' && tag !== 'textarea' && !target.isContentEditable)
+        throw injected.createStacklessError('ELEMENT_NOT_EDITABLE');
+    }
     // Colour controls do not satisfy the driver's editable state. Reach our
     // explicit unsupported-operation result instead of waiting for that state.
     const states = options.requireEditable && inputType !== 'color' ? ['visible', 'enabled', 'editable'] : ['visible', 'enabled'];
@@ -382,7 +392,7 @@ async function fieldState(element, progress, requireEditable, frameVisible = tru
     const documentKeys = !textField && target.tabIndex < 0 && (!active || active === document.body || active === document.documentElement);
     return { kind: textField ? 'text' : 'native', tag, inputType, focused: !!focused, documentKeys,
       length: text.length, caretEnd: target.selectionStart === text.length && target.selectionEnd === text.length };
-  }, { requireEditable, frameVisible }));
+  }, { requireEditable, frameVisible, beforeEntry }));
 }
 async function wheelInto(element, progress, deadline) {
   let stationary = 0, previousX = NaN, previousY = NaN;
@@ -449,7 +459,7 @@ async function scroll(element, progress) {
 async function focus(element, progress, options, mode, frameVisible = true) {
   invariant(mode === 'fill' || mode === 'type' || mode === 'press');
   const before = await element._retryAction(progress, 'focus', action =>
-    fieldState(element, action, mode === 'fill', frameVisible), options);
+    fieldState(element, action, mode === 'fill', frameVisible, mode === 'type'), options);
   if (typeof before === 'string') return before;
   if (before.length > 65536) throw new Error('Input text limit');
   await progress.wait(mode === 'press' ? random(50, 150) : random(1000, 2000));
@@ -469,7 +479,7 @@ async function focus(element, progress, options, mode, frameVisible = true) {
 async function fill(element, progress, value, options, frameVisible, box) {
   if (value.length > 65536) throw new Error('Input text limit');
   const info = await element._retryAction(progress, 'fill', action =>
-    fieldState(element, action, true, frameVisible), options);
+    fieldState(element, action, true, frameVisible, true), options);
   if (typeof info === 'string') return info;
   const keyboard = element._page.keyboard;
   if (info.kind !== 'text') {
