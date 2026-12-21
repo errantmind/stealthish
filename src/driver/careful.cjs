@@ -260,9 +260,15 @@ async function type(keyboard, progress, text, options) {
   let previous = '', lastPress;
   try {
     for (const key of text) {
+      // CR and LF both press Enter. A CRLF pair represents one line break.
+      if (previous === '\r' && key === '\n') {
+        previous = key;
+        continue;
+      }
       let at = lastPress === undefined ? performance.now() : lastPress + (options?.delay ?? keyGap(previous, key));
       const shifted = /^[A-Z@#!$%^&*()_+{}|:"<>?~]$/.test(key);
-      const textOnly = key.codePointAt(0) > 127;
+      // Insert literal whitespace as text. A Tab key press would move focus.
+      const textOnly = key.codePointAt(0) > 127 || key === '\t' || key === '\v' || key === '\f';
       const physical = textOnly ? '' : keyboard._keyDescriptionForString(key).code;
       for (const release of state.releases)
         if (release.active && release.physical === physical) at = Math.max(at, release.due + 5);
@@ -643,7 +649,8 @@ async function fill(element, progress, value, options, frameVisible, box) {
       if (typeof cleared === 'string' || !cleared.focused || cleared.length) throw new Error('Input could not be cleared by keyboard');
     }
   }
-  if (value) await keyboard.type(progress, value, {});
+  // An empty fill ends after clearing. Whitespace is still input.
+  if (value.length) await keyboard.type(progress, value, {});
   return 'done';
 }
 module.exports = { state, move, click, typingState, type, press, hold, wheel, scroll, focus, fill, checkTargetWait };
