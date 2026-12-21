@@ -568,7 +568,7 @@ pub async fn readable(page: &Page, view: &str, selector: Option<&str>) -> Result
     let Value::String(text) = captured["text"].take() else {
         return Err(Fault("EXTRACTION_FAILED"));
     };
-    let structured = match captured["kind"].as_str() {
+    match captured["kind"].as_str() {
         Some(kind @ ("text" | "markdown")) => {
             return Ok(Reading {
                 text,
@@ -582,10 +582,9 @@ pub async fn readable(page: &Page, view: &str, selector: Option<&str>) -> Result
                 warning: None,
             });
         }
-        Some("structured") => true,
-        Some("article") => false,
+        Some("structured") => {}
         _ => return Err(Fault("EXTRACTION_FAILED")),
-    };
+    }
     let Value::String(html) = captured["html"].take() else {
         return Err(Fault("EXTRACTION_FAILED"));
     };
@@ -595,54 +594,37 @@ pub async fn readable(page: &Page, view: &str, selector: Option<&str>) -> Result
     let frames = captured["frames"].as_u64().unwrap_or(0);
     let heading_only = captured["headingOnly"] == true;
     let parsed = tokio::task::spawn_blocking(move || {
-        if structured {
-            use html_to_markdown_rs::{
-                CodeBlockStyle, ConversionOptions, HeadingStyle, InlineDataMedia,
-            };
-            let options = ConversionOptions {
-                heading_style: HeadingStyle::Atx,
-                code_block_style: CodeBlockStyle::Backticks,
-                compact_tables: true,
-                wrap: false,
-                extract_metadata: false,
-                inline_data_media: InlineDataMedia::AltTextOnly,
-                max_input_size: Some(FULL_TEXT_BYTES as u64),
-                ..Default::default()
-            };
-            let result =
-                html_to_markdown_rs::convert(&html, options).map_err(|_| "conversion-failed")?;
-            let content = result
-                .content
-                .filter(|value| !value.trim().is_empty())
-                .ok_or("empty-markdown")?;
-            return Ok(Reading {
-                text: content,
-                format: "markdown",
-                method: "html-to-markdown-rs",
-                fallback_reason: None,
-                warning: if !result.warnings.is_empty() {
-                    Some("Markdown conversion reported a warning; structure may be incomplete.")
-                } else if heading_only {
-                    Some("Only the heading was found in this section. Check the document or outline for adjacent content.")
-                } else if frames > 0 {
-                    Some("Embedded frame contents are separate. Use a snapshot or viewport image to inspect them.")
-                } else { None },
-            });
-        }
-        let options = trafilatura::Options::default()
-            .with_focus(trafilatura::ExtractionFocus::FavorPrecision)
-            .with_exclude_comments(true)
-            .with_html_date_mode(trafilatura::HtmlDateMode::Disabled);
-        let article = trafilatura::extract(&html, &options).map_err(|_| "parser-failed")?;
-        if article.content_text.trim().is_empty() {
-            return Err("no-article");
-        }
+        use html_to_markdown_rs::{CodeBlockStyle, ConversionOptions, HeadingStyle, InlineDataMedia};
+        let options = ConversionOptions {
+            heading_style: HeadingStyle::Atx,
+            code_block_style: CodeBlockStyle::Backticks,
+            compact_tables: true,
+            wrap: false,
+            extract_metadata: false,
+            inline_data_media: InlineDataMedia::AltTextOnly,
+            max_input_size: Some(FULL_TEXT_BYTES as u64),
+            ..Default::default()
+        };
+        let result = html_to_markdown_rs::convert(&html, options).map_err(|_| "conversion-failed")?;
+        let content = result
+            .content
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("empty-markdown")?;
+        let warning = if !result.warnings.is_empty() {
+            Some("Markdown conversion reported a warning; structure may be incomplete.")
+        } else if heading_only {
+            Some("Only the heading was found in this section. Check the document or outline for adjacent content.")
+        } else if frames > 0 {
+            Some("Embedded frame contents are separate. Use a snapshot or viewport image to inspect them.")
+        } else {
+            None
+        };
         Ok(Reading {
-            text: article.content_text,
-            format: "text",
-            method: "trafilatura-rust",
+            text: content,
+            format: "markdown",
+            method: "html-to-markdown-rs",
             fallback_reason: None,
-            warning: None,
+            warning,
         })
     })
     .await

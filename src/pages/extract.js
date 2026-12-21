@@ -252,18 +252,6 @@
             const markdown = /markdown/i.test(document.contentType) || /\.(md|markdown)$/i.test(location.pathname);
             return {kind: markdown ? 'markdown' : 'text', text: pre.textContent};
         }
-    }
-    if (view === 'article') {
-        // Prefer an unambiguous publisher-marked article over guessing from prose.
-        const primary = copy.querySelector('main,[role="main"]') || copy;
-        const articles = primary.querySelectorAll('article,[role="article"]');
-        if (articles.length !== 1 || !articles[0].textContent.trim()) {
-            const html = copy.outerHTML;
-            if (html.length > maxUnits) return {tooLarge: 'markup'};
-            return {kind: 'article', html, text: compact(primary.textContent), frames: structure.frames};
-        }
-        main = articles[0];
-    } else if (!selected) {
         // Never choose only the first article from a collection.
         const mains = copy.querySelectorAll('main,[role="main"]');
         if (mains.length === 1 && Array.from(copy.querySelectorAll('article,[role="article"]')).every(article => mains[0].contains(article))) main = mains[0];

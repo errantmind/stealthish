@@ -1988,7 +1988,7 @@ impl Session {
                         ("element" | "section", Some(_)) => {
                             Some(obs.resolve(&page, string(p, "ref", 96)?).await?)
                         }
-                        ("document" | "article", None) => None,
+                        ("document", None) => None,
                         _ => return Err(Fault("INVALID_REQUEST")),
                     };
                     let reading =
@@ -2007,7 +2007,7 @@ impl Session {
                     {
                         return Err(Fault("DOCUMENT_LOADING"));
                     }
-                    // A document or article read never includes child-frame contents.
+                    // A document read never includes child-frame contents.
                     // A frame change still retires all references and coordinates.
                     if obs.same_frames()? {
                         out["data"]["observation"] = json!(obs.generation());
