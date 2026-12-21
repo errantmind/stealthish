@@ -34,22 +34,24 @@ pub fn string<'a>(p: &'a Value, key: &str, max: usize) -> Result<&'a str> {
 }
 
 pub struct Observations {
+    generation: ArrayString<32>,
     nonce: ArrayString<32>,
     references: Vec<ArrayString<48>>,
     document: Option<Value>,
     pub(crate) frame_revision: Arc<Mutex<u64>>,
-    snapshot_revision: u64,
+    document_revision: u64,
     image_revision: u64,
     image: Option<(ArrayString<32>, Value, [f64; 4], u32, u32)>,
 }
 impl Default for Observations {
     fn default() -> Self {
         Self {
+            generation: ArrayString::new(),
             nonce: ArrayString::new(),
             references: Vec::with_capacity(8192),
             document: None,
             frame_revision: Arc::new(Mutex::new(0)),
-            snapshot_revision: 0,
+            document_revision: 0,
             image_revision: 0,
             image: None,
         }
@@ -64,20 +66,55 @@ impl Observations {
         Ok(revision)
     }
     pub fn invalidate(&mut self) {
+        self.generation.clear();
         self.nonce.clear();
         self.references.clear();
         self.document = None;
         self.image = None;
     }
-    pub async fn snapshot(&mut self, page: &Page, boxes: bool, buffer: &mut String) -> Result<()> {
-        self.invalidate();
-        buffer.clear();
-        self.nonce = identifier()?;
+    // Reads of the same document coexist. Only replacement of the document, a
+    // frame change, or an action retires the entire generation.
+    pub async fn begin(&mut self, page: &Page) -> Result<()> {
         let revision = self.revision()?;
-        let before: Value = page
-            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
+        let stamp: Value = page
+            .evaluate(DOCUMENT, None::<&()>)
             .await
             .map_err(snapshot_fault)?;
+        if self.document.as_ref() != Some(&stamp) || self.document_revision != revision {
+            self.invalidate();
+            self.document_revision = revision;
+            self.document = Some(stamp);
+            self.generation = identifier()?;
+        }
+        Ok(())
+    }
+    pub async fn same_document(&self, page: &Page) -> Result<bool> {
+        let stamp: Value = page
+            .evaluate(DOCUMENT, None::<&()>)
+            .await
+            .map_err(snapshot_fault)?;
+        Ok(self.document.as_ref() == Some(&stamp))
+    }
+    pub fn same_frames(&self) -> Result<bool> {
+        Ok(self.revision()? == self.document_revision)
+    }
+    pub async fn current(&self, page: &Page) -> Result<bool> {
+        Ok(self.same_document(page).await? && self.same_frames()?)
+    }
+    pub fn generation(&self) -> &str {
+        assert!(!self.generation.is_empty());
+        self.generation.as_str()
+    }
+    pub async fn snapshot(
+        &mut self,
+        page: &Page,
+        controls: bool,
+        boxes: bool,
+        buffer: &mut String,
+    ) -> Result<Option<&'static str>> {
+        self.references.clear();
+        buffer.clear();
+        self.nonce = identifier()?;
         let text = page
             .aria_snapshot(
                 AriaSnapshotOptions::default()
@@ -86,28 +123,56 @@ impl Observations {
             )
             .await
             .map_err(snapshot_fault)?;
-        if text.len() > FULL_TEXT_BYTES {
-            return Err(Fault("CONTENT_LIMIT"));
-        }
         let mut redact = None;
+        let mut remaining = FULL_TEXT_BYTES;
         for (index, line) in text.lines().enumerate() {
-            if index > 120000 {
-                return Err(Fault("CONTENT_LIMIT"));
+            if index >= 120_000 {
+                return Ok(Some("ARIA collection reached the 120,000-line limit."));
             }
+            if line.len() >= remaining {
+                return Ok(Some("ARIA collection reached the 8 MB source limit."));
+            }
+            remaining -= line.len() + 1;
             let leading = line.len() - line.trim_start().len();
             let node = line.trim_start();
             if redact.is_some_and(|indent| leading <= indent) {
                 redact = None;
             }
-            let value_field = ["textbox", "searchbox", "spinbutton", "combobox"]
-                .iter()
-                .any(|role| {
-                    node.strip_prefix("- ")
-                        .and_then(|n| n.strip_prefix(role))
-                        .is_some_and(|s| s.is_empty() || s.starts_with([' ', ':']))
-                });
-            if buffer.len() + line.len() + 20 > FULL_TEXT_BYTES {
-                return Err(Fault("CONTENT_LIMIT"));
+            let role = node
+                .strip_prefix("- ")
+                .and_then(|s| s.split([' ', ':']).next())
+                .unwrap_or("");
+            let value_field = matches!(role, "textbox" | "searchbox" | "spinbutton" | "combobox");
+            if controls
+                && (redact.is_some()
+                    || !(value_field
+                        || matches!(
+                            role,
+                            "button"
+                                | "link"
+                                | "checkbox"
+                                | "radio"
+                                | "switch"
+                                | "tab"
+                                | "slider"
+                                | "listbox"
+                                | "option"
+                                | "menuitem"
+                                | "menuitemcheckbox"
+                                | "menuitemradio"
+                                | "treeitem"
+                                | "scrollbar"
+                                | "summary"
+                        )
+                        || node.contains("[cursor=pointer]")
+                        || node.contains("[expanded")))
+            {
+                continue;
+            }
+            let line_start = buffer.len();
+            let previous_refs = self.references.len();
+            if line_start + line.len() + 20 > FULL_TEXT_BYTES {
+                return Ok(Some("ARIA collection reached the 8 MB output limit."));
             }
             if redact.is_some() {
                 buffer.push_str(&line[..leading]);
@@ -164,9 +229,19 @@ impl Observations {
                 {
                     continue;
                 }
-                if self.references.len() == 8192 || buffer.len() + at - start + 64 > FULL_TEXT_BYTES
+                // Keep only whole lines with resolvable references, including when
+                // the document exceeds the reference table before the text budget.
+                if self.references.len() == self.references.capacity()
+                    || buffer.len() + line.len() - start + 64 > FULL_TEXT_BYTES
                 {
-                    return Err(Fault("CONTENT_LIMIT"));
+                    let reason = if self.references.len() == self.references.capacity() {
+                        "ARIA collection reached the 8,192-reference limit."
+                    } else {
+                        "ARIA collection reached the 8 MB output limit."
+                    };
+                    buffer.truncate(line_start);
+                    self.references.truncate(previous_refs);
+                    return Ok(Some(reason));
                 }
                 self.references
                     .push(ArrayString::from(raw).expect("bounded reference"));
@@ -175,29 +250,33 @@ impl Observations {
                     .expect("string write");
                 start = raw_start + length + 1;
             }
-            if buffer.len() + end - start + 20 > FULL_TEXT_BYTES {
-                return Err(Fault("CONTENT_LIMIT"));
-            }
+            assert!(buffer.len() + end - start + 20 <= FULL_TEXT_BYTES);
             buffer.push_str(&line[start..end]);
             if hidden {
                 buffer.push_str(" [value omitted]");
             }
             buffer.push('\n');
         }
-        let after: Value = page
-            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
-            .await
-            .map_err(snapshot_fault)?;
-        if before != after || self.revision()? != revision {
-            self.invalidate();
-            return Err(Fault("DOCUMENT_LOADING"));
-        }
-        self.snapshot_revision = revision;
-        self.document = Some(before);
-        Ok(())
+        Ok(None)
     }
     pub async fn resolve(&self, page: &Page, id: &str) -> Result<ArrayString<64>> {
         let (generation, index) = id.split_once('.').ok_or(Fault("STALE_REFERENCE"))?;
+        if self.document.is_none() || !self.current(page).await? {
+            return Err(Fault("STALE_REFERENCE"));
+        }
+        let mut selector = ArrayString::new();
+        if generation == self.generation.as_str() && index.starts_with('d') {
+            let number = index[1..]
+                .parse::<u16>()
+                .ok()
+                .filter(|i| *i < 8192)
+                .ok_or(Fault("STALE_REFERENCE"))?;
+            write!(selector, "observed={generation}.d{number}").expect("bounded element ID");
+            if page.locator(selector.as_str()).count().await? != 1 {
+                return Err(Fault("STALE_REFERENCE"));
+            }
+            return Ok(selector);
+        }
         if self.nonce.is_empty() || generation != self.nonce.as_str() {
             return Err(Fault("STALE_REFERENCE"));
         }
@@ -206,21 +285,74 @@ impl Observations {
             .ok()
             .and_then(|i| self.references.get(i))
             .ok_or(Fault("STALE_REFERENCE"))?;
-        let current: Value = page
-            .evaluate("() => [location.href,performance.timeOrigin]", None::<&()>)
-            .await?;
-        if self.document.as_ref() != Some(&current) || self.revision()? != self.snapshot_revision {
-            return Err(Fault("STALE_REFERENCE"));
-        }
-        let mut selector = ArrayString::new();
         write!(selector, "aria-ref={raw}").expect("bounded reference");
         Ok(selector)
+    }
+    pub async fn index(&self, page: &Page, view: &str, params: &Value) -> Result<Value> {
+        let mut options = json!({"view":view,"generation":self.generation(),"offset":number(params,"offset",0,0,50_000)?});
+        if view == "find" {
+            let query = string(params, "query", 512)?.trim();
+            if query.is_empty() {
+                return Err(Fault("INVALID_REQUEST"));
+            }
+            options["query"] = json!(query);
+        }
+        if let Some(id) = params.get("ref") {
+            let (generation, suffix) = id
+                .as_str()
+                .and_then(|s| s.split_once(".d"))
+                .ok_or(Fault("STALE_REFERENCE"))?;
+            if generation != self.generation() {
+                return Err(Fault("STALE_REFERENCE"));
+            }
+            let index = suffix
+                .parse::<u16>()
+                .ok()
+                .filter(|i| *i < 8192)
+                .ok_or(Fault("STALE_REFERENCE"))?;
+            options["nodeIndex"] = json!(index);
+        }
+        let mut result: Value = page
+            .evaluate(RENDERED, Some(&options))
+            .await
+            .map_err(snapshot_fault)?;
+        check_size(&result)?;
+        if result["stale"] == true {
+            return Err(Fault("STALE_REFERENCE"));
+        }
+        if result["loading"] == true {
+            return Err(Fault("DOCUMENT_LOADING"));
+        }
+        result["observation"] = json!(self.generation());
+        Ok(result)
     }
     pub async fn capture(&mut self, page: &Page, params: &Value) -> Result<(Vec<u8>, Value)> {
         self.image = None;
         let revision = self.revision()?;
         let full = flag(params, "fullPage")?;
-        let geometry: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        // Establish the generation even when a crop or a plain screenshot is
+        // the first observation. A later read must not retire its coordinates.
+        self.begin(page).await?;
+        let metadata = if params["view"] == "visual" {
+            Some(self.index(page, "visual", params).await?)
+        } else {
+            None
+        };
+        let geometry: Value = page
+            .evaluate(GEOMETRY, Some(&self.generation()))
+            .await
+            .map_err(snapshot_fault)?;
+        if let Some(summary) = metadata.as_ref() {
+            // Do not pair an image with geometry sampled before a scroll or resize.
+            if summary["viewport"][0] != geometry[0]
+                || summary["viewport"][1] != geometry[1]
+                || summary["scroll"]["position"][0] != geometry[2]
+                || summary["scroll"]["position"][1] != geometry[3]
+                || summary["regions"] != geometry[11]
+            {
+                return Err(Fault("STALE_IMAGE"));
+            }
+        }
         let get = |i: usize| {
             geometry[i]
                 .as_f64()
@@ -266,13 +398,19 @@ impl Observations {
                 height: rect[3],
             });
         }
-        let png = page.screenshot(options.build()).await?;
+        let png = page
+            .screenshot(options.build())
+            .await
+            .map_err(snapshot_fault)?;
         if png.len() < 24 || png.len() > 8 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(Fault("CONTENT_LIMIT"));
         }
         let width = u32::from_be_bytes(png[16..20].try_into().expect("PNG dimension"));
         let height = u32::from_be_bytes(png[20..24].try_into().expect("PNG dimension"));
-        let after: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        let after: Value = page
+            .evaluate(GEOMETRY, Some(&self.generation()))
+            .await
+            .map_err(snapshot_fault)?;
         if geometry != after || width == 0 || height == 0 || self.revision()? != revision {
             return Err(Fault("STALE_IMAGE"));
         }
@@ -284,15 +422,20 @@ impl Observations {
             self.image = Some((id, after, rect, width, height));
             Some(id)
         };
-        Ok((
-            png,
-            json!({
+        let mut result = json!({
                 "format": "png", "mimeType": "image/png",
                 "imageId": image.as_ref().map(|v| v.as_str()), "width": width, "height": height,
                 "fullPage": full, "coordinateSpace": "image",
                 "viewportRect": if full {Value::Null} else {json!({"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]})}
-            }),
-        ))
+        });
+        if let Some(metadata) = metadata {
+            if !self.current(page).await? {
+                self.image = None;
+                return Err(Fault("STALE_IMAGE"));
+            }
+            result["page"] = metadata;
+        }
+        Ok((png, result))
     }
     pub async fn point(&self, page: &Page, params: &Value) -> Result<(f64, f64)> {
         let (id, geometry, rect, width, height) =
@@ -300,7 +443,7 @@ impl Observations {
         if params["imageId"].as_str() != Some(id.as_str()) {
             return Err(Fault("STALE_IMAGE"));
         }
-        let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        let now: Value = page.evaluate(GEOMETRY, Some(&self.generation())).await?;
         if &now != geometry || self.revision()? != self.image_revision {
             return Err(Fault("STALE_IMAGE"));
         }
@@ -324,16 +467,24 @@ impl Observations {
         if stored.as_str() != id {
             return Err(Fault("STALE_IMAGE"));
         }
-        let now: Value = page.evaluate(GEOMETRY, None::<&()>).await?;
+        let now: Value = page.evaluate(GEOMETRY, Some(&self.generation())).await?;
         if &now != geometry || self.revision()? != self.image_revision {
             return Err(Fault("STALE_IMAGE"));
         }
         Ok(())
     }
 }
-// These errors mean a snapshot read lost its document, not that an input reference
-// is safe to refresh. Only snapshot acquisition uses this mapping.
-fn snapshot_fault(error: playwright_rs::Error) -> Fault {
+fn check_size(captured: &Value) -> Result<()> {
+    match captured.get("tooLarge").and_then(Value::as_str) {
+        None => Ok(()),
+        Some("nodes") => Err(Fault("DOCUMENT_NODE_LIMIT")),
+        Some("text") => Err(Fault("DOCUMENT_TEXT_LIMIT")),
+        Some("markup") => Err(Fault("DOCUMENT_HTML_LIMIT")),
+        Some(_) => Err(Fault("INVALID_OBSERVATION")),
+    }
+}
+// A passive read lost its document. This never authorizes retrying input.
+pub(crate) fn snapshot_fault(error: playwright_rs::Error) -> Fault {
     match &error {
         playwright_rs::Error::ProtocolError(message)
         | playwright_rs::Error::ServerError(message)
@@ -349,7 +500,15 @@ fn snapshot_fault(error: playwright_rs::Error) -> Fault {
     }
 }
 
-const GEOMETRY: &str = "() => [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,document.documentElement.scrollWidth,document.documentElement.scrollHeight,visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop]";
+const DOCUMENT: &str = "() => [location.href,performance.timeOrigin]";
+const RENDERED: &str = include_str!("pages/extract.js");
+const GEOMETRY: &str = r#"generation => {
+    const state = globalThis[Symbol.for('document-observations')];
+    return [innerWidth,innerHeight,scrollX,scrollY,location.href,performance.timeOrigin,
+        document.documentElement.scrollWidth,document.documentElement.scrollHeight,
+        visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop,
+        state?.generation === generation ? state.geometry() : []];
+}"#;
 
 pub struct Reading {
     pub text: String,
@@ -384,13 +543,28 @@ impl Reading {
     }
 }
 
-pub async fn readable(page: &Page) -> Result<Reading> {
-    let mut captured: Value = page
-        .evaluate(include_str!("pages/extract.js"), None::<&()>)
-        .await?;
-    if captured["tooLarge"] == true {
-        return Err(Fault("CONTENT_LIMIT"));
+pub async fn readable(page: &Page, view: &str, selector: Option<&str>) -> Result<Reading> {
+    let options = json!({"view":view});
+    let mut captured: Value = if let Some(selector) = selector {
+        page.locator(selector)
+            .evaluate(RENDERED, Some(options))
+            .await
+            .map_err(snapshot_fault)?
+    } else {
+        page.evaluate(RENDERED, Some(&options))
+            .await
+            .map_err(snapshot_fault)?
+    };
+    if captured["loading"] == true {
+        return Err(Fault("DOCUMENT_LOADING"));
     }
+    if captured["stale"] == true {
+        return Err(Fault("STALE_REFERENCE"));
+    }
+    if captured["notHeading"] == true {
+        return Err(Fault("NOT_A_HEADING"));
+    }
+    check_size(&captured)?;
     let Value::String(text) = captured["text"].take() else {
         return Err(Fault("EXTRACTION_FAILED"));
     };
@@ -418,6 +592,8 @@ pub async fn readable(page: &Page) -> Result<Reading> {
     if html.len() > FULL_TEXT_BYTES {
         return Err(Fault("CONTENT_LIMIT"));
     }
+    let frames = captured["frames"].as_u64().unwrap_or(0);
+    let heading_only = captured["headingOnly"] == true;
     let parsed = tokio::task::spawn_blocking(move || {
         if structured {
             use html_to_markdown_rs::{
@@ -444,9 +620,13 @@ pub async fn readable(page: &Page) -> Result<Reading> {
                 format: "markdown",
                 method: "html-to-markdown-rs",
                 fallback_reason: None,
-                warning: (!result.warnings.is_empty()).then_some(
-                    "Markdown conversion reported a warning; structure may be incomplete.",
-                ),
+                warning: if !result.warnings.is_empty() {
+                    Some("Markdown conversion reported a warning; structure may be incomplete.")
+                } else if heading_only {
+                    Some("Only the heading was found in this section. Check the document or outline for adjacent content.")
+                } else if frames > 0 {
+                    Some("Embedded frame contents are separate. Use a snapshot or viewport image to inspect them.")
+                } else { None },
             });
         }
         let options = trafilatura::Options::default()

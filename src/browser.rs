@@ -208,6 +208,12 @@ impl Browser {
             if status["result"]["configured"] != true || status["result"]["errors"] != 0 {
                 return Err(Fault("IDENTITY_INVALID"));
             }
+            if config.headless && !maintenance {
+                driver
+                    .selectors()
+                    .register("observed", include_str!("pages/reference.js"), Some(true))
+                    .await?;
+            }
             let blank = context.new_page().await?;
             use playwright_rs::server::channel_owner::ChannelOwner;
             let pages = context.pages();

@@ -4,7 +4,7 @@ A Rust executable and async Rust client for retail Chrome. One foreground backen
 
 ## Use with Pi
 
-Use the [Pi browser extension](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md). At backend startup Pi selects the newest published release, including prereleases. It checks the manifest and host executable against GitHub’s asset digests, runs `ensure`, and sends requests over stdin. The adapter requires a native release. A missing target or bad download stops setup; Pi does not fall back to an earlier release.
+Use the [Pi browser extension](https://github.com/errantmind/pi-extensions/blob/master/extensions/internet-browser/README.md). At backend startup Pi selects the newest published release, including prereleases. It checks the manifest and host executable against GitHub’s asset digests, runs `ensure`, and sends requests over stdin. The current adapter requires `capabilities.piAdapter: 2` (v0.3.0-alpha.1). Deploy the adapter and runtime together. If release discovery is offline, Pi can reuse the verified active installation. A bad download is not a reason to downgrade.
 
 For an unpublished native release, set `PI_STEALTHISH_NATIVE_MANIFEST` to the absolute path of **your own trusted local build** and `PI_STEALTHISH_DATA_DIR` to a separate absolute data directory before starting Pi. This opts in to that local build instead of GitHub. Unset both to return to normal release selection.
 
@@ -22,13 +22,31 @@ Send one JSON line at a time and read the reply before sending the next:
 
 Other operations: `snapshot`, `interact`, `tabs`, `screenshot`, `search`, `restart`, `session_status`. Snapshots have optional boxes and opaque references. Screenshots may be cropped; ordinary visual input consumes its image ID. Extraction reads only the loaded page. Text and image artifacts stay under `artifacts/`. Kagi is the default of six supported search engines. Sign-in forms use ordinary `interact` actions. `data.authentication` describes a sign-in page or dialog (`required`) or an optional form (`form-present`). Neither pauses browsing. Explicit `run --headed` permits manual access and blocks automated inspection and input.
 
-An HTTP 401 (`AUTH_REQUIRED`) and `CONSENT_REQUIRED` apply to the document, not every page on its host. Denial, verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. An open tab is inspected without navigation or input. If the original tab has closed, confirmation releases its remaining restriction without opening a page. An active `Retry-After` cannot be cleared this way.
+An HTTP 401 (`AUTH_REQUIRED`) and a consent prompt (`CONSENT_REQUIRED`) apply to the document, not every page on its host. A 401 alone does not establish that a sign-in form exists. A consent prompt can appear alongside readable content. Inspect the current tab; do not resubmit the request or choose consent for the user. Denial, verification, and HTTP 429 have separate outcomes. `retryAfterSeconds` reports the remaining server delay. For an explicit user recheck, send `resume` with the original `tabId` and `confirmed: true`. An open tab is inspected without navigation or input. If the original tab has closed, confirmation releases its remaining restriction without opening a page. An active `Retry-After` cannot be cleared this way.
 
 Verification encounters are bounded. An automatic check gets one passive wait of up to ten seconds. A remaining check returns `data.challenge`, its encounter ID, and a viewport image. Only `allowInput` permits input; include `verificationId` and the current `imageId`. `allowWait` permits passive waiting only. Each action consumes its image and returns another. The default encounter limit is 40 actions or 300 seconds, shared across calls and rounds. Expiry, failure, consent, sign-in and access denial do not authorize more verification input. Search continuation reads the current page without resubmitting. Frame changes invalidate earlier references and images.
 
-`extract` returns `data.text`, `data.format` (`markdown` or `text`) and `data.method`. Structured pages use compact Markdown with headings, links, code fences, tables and explicit callout labels. The browser includes visible content from open shadow roots and assigned slots. Plain text and publisher Markdown retain their line breaks. Other articles use Trafilatura. If conversion falls back to filtered text, the reply includes `data.fallbackReason` and a warning. Raw HTML (`includeHtml`) is separate and does not include shadow roots.
+### Choose what to read
 
-Use `saveOnTruncation: true` to save the complete extraction as a private `.md` or `.txt` file when it exceeds `maxChars`. `data.artifact.path` identifies that file; search its headings to read a section without fetching the page again. Use a viewport screenshot for diagrams and content missing from the document.
+The CLI and Rust client separate actions from observations. Send `navigate` or `interact` once, then choose the next read. Pi combines these calls when you specify a follow-up view.
+
+| Operation | `params.view` | Result |
+|---|---|---|
+| `screenshot` | `visual` | Current viewport image plus `data.image.page`: CSS dimensions, root scroll position and extent, up to eight visible scroll regions, structure counts and short heading lists. Omit `view` for a plain image, `clip` or `fullPage`. |
+| `snapshot` | `snapshot` (default), `controls` | ARIA tree or control lines, with current references and optional `boxes`. |
+| `snapshot` | `outline`, `find` | `data.index.entries` in document order. `find` takes a literal case-insensitive `query`. Pass `nextOffset` as `offset` for another 64 entries. A semantic `ref` restricts the read to a node or heading branch. |
+| `extract` | `document` (default), `article` | Markdown from the loaded content. Article mode prefers a single marked article in the main region, otherwise it uses Trafilatura. Plain text and publisher Markdown preserve line breaks. |
+| `extract` | `section`, `element` | Read only the specified `ref`. A section runs to the next heading of equal or higher rank within the enclosing article or landmark. It can span sibling containers. |
+
+Semantic reads traverse visible content, assigned slots and open shadow roots of the top document. `incomplete` describes coverage, not page readiness. An index can report `limit` with partial counts and matches. `nextOffset` pages through collected entries only. ARIA stops at a complete line and sets `truncation.sourceTruncated` if collection reaches a limit. Zero headings is valid. Use ARIA or the viewport for frames and controls. No read opens collapsed controls or scrolls to collect content.
+
+Read-only requests can share one document observation. A new ARIA view replaces ARIA references, and a new screenshot replaces the image. Actions, navigation and frame changes invalidate the old observation. Use a scroll region’s `ref` with `interact` and `action: "scroll"` to direct wheel input.
+
+`extract` returns `data.text`, `data.format` and `data.method`. A filtered-text fallback includes `data.fallbackReason` and a warning. Use `saveOnTruncation: true` to retain the complete `.md` or `.txt` file at `data.artifact.path` when `maxChars` cuts the response. `includeHtml` saves the whole page’s raw HTML separately, not the selected section or shadow roots.
+
+### Session behavior
+
+Default URL navigation waits for `DOMContentLoaded`, then uses at most three seconds of the remaining navigation budget. `data.readiness.state` reports `quiet`, `replaced` or `unsettled`. Quiet means the document reached `complete` and 500 ms passed without changes to text or child nodes or a resource finishing. It does not guarantee that an app has all its data. A 401 gets one passive recheck for a replacement document. Observe the current tab again if needed. Explicit `waitUntil` skips the extra wait. Search uses its own result checks.
 
 A completed driver timeout preserves the session. An interrupted operation whose completion is unknown closes it. The navigation budget uses `timeoutMs` or the configured `navigation_timeout`, plus 30 seconds for result collection. `session_status` reports these budgets in milliseconds. Search replies distinguish `truncation.sourceTruncated` (collection limits) from the returned text limit.
 

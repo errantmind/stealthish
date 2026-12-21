@@ -57,9 +57,11 @@ impl std::error::Error for Fault {}
 impl Fault {
     pub fn message(self) -> &'static str {
         match self.0 {
-            "AUTH_REQUIRED" => "This document requires sign-in. Public pages remain available.",
+            "AUTH_REQUIRED" => {
+                "The document returned HTTP 401. Inspect the current tab before assuming sign-in is necessary."
+            }
             "CONSENT_REQUIRED" => {
-                "This document needs a consent decision. Return control to a person; other public pages remain available."
+                "The page shows a consent prompt. The content may already be visible."
             }
             "VERIFICATION_PENDING" => {
                 "Verification is loading on the existing page. Wait without sending input or repeating the request."
@@ -149,11 +151,29 @@ impl Fault {
             "HTTP_DOCUMENT_REJECTED" => {
                 "Chrome did not display the HTTP response. No request was repeated."
             }
+            "DOCUMENT_NODE_LIMIT" => {
+                "Reached 50,000 document nodes. Use the partial outline, find or viewport instead."
+            }
+            "DOCUMENT_TEXT_LIMIT" => {
+                "Reached 2 million visible text units. Use the partial outline, find or viewport instead."
+            }
+            "DOCUMENT_HTML_LIMIT" => {
+                "Filtered markup exceeds 2 million units. Use an outline or a narrower selection."
+            }
+            "RAW_HTML_LIMIT" => "Raw HTML exceeds 2 million units. Read without includeHtml.",
+            "CONTENT_LIMIT" => {
+                "The observation exceeds its collection limit. Request a smaller view."
+            }
             "DOCUMENT_LOADING" => {
                 "The document is still changing. Observe the current tab later; do not repeat the action."
             }
             "TAB_NOT_FOUND" => "That tab is no longer open in this browser session.",
-            "STALE_REFERENCE" => "Take a new snapshot before using this reference.",
+            "STALE_REFERENCE" => {
+                "The reference expired. Observe the current page again before using a reference."
+            }
+            "NOT_A_HEADING" => {
+                "Section reads need a heading reference. Use an element read for other targets."
+            }
             "STALE_IMAGE" => "Take a new viewport screenshot before using these coordinates.",
             _ => "The operation did not complete.",
         }
