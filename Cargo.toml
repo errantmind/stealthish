@@ -1,6 +1,6 @@
 [package]
 name = "stealthish"
-version = "0.3.0-alpha.6"
+version = "0.3.0-alpha.7"
 default-run = "stealthish"
 edition = "2024"
 rust-version = "1.100.1"
@@ -18,8 +18,8 @@ required-features = ["packaging"]
 packaging = ["dep:goblin"]
 
 [dependencies]
-# The ELF reader is used only on the publisher's machine.
-goblin = { version = "=0.10.5", optional = true, default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
+# ELF and Mach-O inspection is only used by the release packer.
+goblin = { version = "=0.10.5", optional = true, default-features = false, features = ["std", "elf32", "elf64", "mach64", "endian_fd"] }
 arrayvec = "=0.7.8"
 playwright-rs = { version = "=0.20.1", default-features = false, features = ["ring"] }
 html-to-markdown-rs = { version = "=4.1.0", default-features = false }
@@ -42,6 +42,8 @@ walkdir = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
+
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

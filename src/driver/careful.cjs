@@ -476,6 +476,11 @@ async function scroll(element, progress) {
   }
   await wheelInto(element, progress, deadline);
 }
+// On macOS End scrolls the document; Command+Down moves the insertion point.
+function endOfField(tag) {
+  if (process.platform === 'darwin') return 'Meta+ArrowDown';
+  return tag === 'input' ? 'End' : 'ControlOrMeta+End';
+}
 async function focus(element, progress, options, mode, frameVisible = true) {
   invariant(mode === 'fill' || mode === 'type' || mode === 'press');
   const before = await element._retryAction(progress, 'focus', action =>
@@ -494,7 +499,7 @@ async function focus(element, progress, options, mode, frameVisible = true) {
     if (typeof after === 'string') throw new Error('Input target changed after focus');
     if (!after.focused && (select || mode === 'fill' || !after.documentKeys)) throw new Error('Input target did not receive focus');
     if (mode === 'type' && after.kind === 'text' && !after.caretEnd) {
-      await element._page.keyboard.press(progress, after.tag === 'input' ? 'End' : 'ControlOrMeta+End');
+      await element._page.keyboard.press(progress, endOfField(after.tag));
     }
   }
   await progress.wait(random(100, 250));
@@ -640,7 +645,7 @@ async function fill(element, progress, value, options, frameVisible, box) {
     if (typeof remaining === 'string' || !remaining.focused) throw new Error('Input target changed while clearing');
     if (remaining.length > 65536) throw new Error('Input text limit');
     if (remaining.length) {
-      await keyboard.press(progress, remaining.tag === 'input' ? 'End' : 'ControlOrMeta+End');
+      await keyboard.press(progress, endOfField(remaining.tag));
       for (let index = 0; index < remaining.length; ++index) {
         await keyboard.press(progress, 'Backspace');
         await progress.wait(random(15, 40));

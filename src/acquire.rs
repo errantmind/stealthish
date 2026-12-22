@@ -166,15 +166,18 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
         None,
     )?;
     crate::identity::prepare(&driver)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        use std::io::{Seek, SeekFrom};
-        let node_name = format!("node-v{NODE_VERSION}-linux-x64");
+        #[cfg(target_os = "linux")]
+        const NODE_SHA: &str = "6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff";
+        #[cfg(target_os = "macos")]
+        const NODE_SHA: &str = "bed7eea5325e1108f32ce5228ddd6a5f0f08a499ee42aa7442aea583702f6057";
+        let node_name = format!("node-v{NODE_VERSION}-{TARGET}");
         let node = download(
             cache,
             &format!("{node_name}.tar.gz"),
             &format!("https://nodejs.org/dist/v{NODE_VERSION}/{node_name}.tar.gz"),
-            "6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff",
+            NODE_SHA,
         )?;
         extract(
             GzDecoder::new(File::open(node)?),
@@ -182,6 +185,10 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
             &driver,
             Some("node"),
         )?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek, SeekFrom};
         let filename = format!("google-chrome-stable_{CHROME_VERSION}-1_amd64.deb");
         let deb = download(
             cache,
@@ -223,30 +230,145 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
             }
             source.seek(SeekFrom::Current((size + (size % 2)) as i64))?;
         }
-        if !release.join(CHROME).is_file() {
+        crate::blocker::register(&release.join("browser/extensions"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        let image = crate::release::macos_image()?;
+        let dmg = download(
+            cache,
+            &format!("chrome-{}.dmg", image.sha256),
+            image.url,
+            image.sha256,
+        )?;
+        if fs::metadata(&dmg)?.len() != image.size {
             return Err(Fault("ARCHIVE_INVALID"));
         }
-        let directory = release.join("browser/extensions");
+        let run = |cmd: &mut Command, seconds, error: Fault| -> Result<()> {
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| error)?;
+            wait(&mut child, seconds).map_err(|_| error)
+        };
+        let directory = release.join("browser");
         private_dir(&directory)?;
-        let mut entry = File::create_new(directory.join(format!("{STORE_ID}.json")))?;
-        serde_json::to_writer(
-            &mut entry,
-            &serde_json::json!({"external_update_url":STORE_URL}),
+        let bundle = directory.join("Google Chrome.app");
+        // The mount must stay outside staging. Never run recursive cleanup on it,
+        // even if macOS attached the image but the command timed out.
+        let mount = tempfile::Builder::new()
+            .prefix("chrome-mount-")
+            .tempdir_in(cache)?
+            .keep();
+        let mounted = run(
+            Command::new("/usr/bin/hdiutil")
+                .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&dmg),
+            120,
+            Fault("MACOS_IMAGE_MOUNT"),
+        );
+        let attached = mounted.is_ok()
+            || fs::metadata(&mount).is_ok_and(|info| {
+                fs::metadata(cache).is_ok_and(|parent| info.dev() != parent.dev())
+            });
+        let copied = mounted.and_then(|()| {
+            run(
+                Command::new("/usr/bin/ditto")
+                    .arg(mount.join("Google Chrome.app"))
+                    .arg(&bundle),
+                180,
+                Fault("MACOS_BUNDLE_COPY"),
+            )
+        });
+        if attached {
+            run(
+                Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount),
+                60,
+                Fault("MACOS_IMAGE_DETACH"),
+            )?;
+        }
+        match fs::remove_dir(&mount) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        copied?;
+        // Validate the complete bundle, then constrain just the outer app. Its
+        // nested helper bundles have their own identifiers. Never re-sign Chrome.
+        let invalid = Fault("MACOS_BUNDLE_INVALID");
+        run(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep", "--all-architectures"])
+                .arg(&bundle),
+            120,
+            invalid,
+        )?;
+        let requirement = format!(
+            r#"-R=anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV" and info[CFBundleShortVersionString] = "{CHROME_VERSION}""#
+        );
+        run(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(requirement)
+                .arg(&bundle),
+            60,
+            invalid,
+        )?;
+        // Verification checks the slices present, not whether ARM64 is among them.
+        // Select the slice in display mode without requiring Xcode's lipo tool.
+        run(
+            Command::new("/usr/bin/codesign")
+                .args(["--display", "--architecture", "arm64"])
+                .arg(&bundle),
+            30,
+            invalid,
         )?;
     }
     #[cfg(windows)]
     windows_components(cache, release)?;
-    if !release.join(NODE).is_file() || !driver.join("package/cli.js").is_file() {
+    if !release.join(CHROME).is_file()
+        || !release.join(NODE).is_file()
+        || !driver.join("package/cli.js").is_file()
+    {
         return Err(Fault("ARCHIVE_INVALID"));
     }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn wait(child: &mut std::process::Child, seconds: u64) -> Result<()> {
+    assert!((1..=180).contains(&seconds));
+    let started = std::time::Instant::now();
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Fault("ACQUISITION_FAILED"))
+                };
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(seconds) => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Ok(None) => break Fault("TIMEOUT"),
+            Err(_) => break Fault("ACQUISITION_FAILED"),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(failure)
 }
 
 #[cfg(windows)]
 fn windows_components(cache: &Path, release: &Path) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     use std::process::{Command, Stdio};
-    use std::time::Instant;
     let node = download(
         cache,
         &format!("node-v{NODE_VERSION}-win-x64.exe"),
@@ -281,28 +403,6 @@ fn windows_components(cache: &Path, release: &Path) -> Result<()> {
     let system =
         PathBuf::from(std::env::var_os("SystemRoot").ok_or(Fault("UNSUPPORTED_PLATFORM"))?)
             .join("System32");
-    let wait = |child: &mut std::process::Child, seconds: u64| -> Result<()> {
-        let started = Instant::now();
-        let failure = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err(Fault("ACQUISITION_FAILED"))
-                    };
-                }
-                Ok(None) if started.elapsed() < Duration::from_secs(seconds) => {
-                    std::thread::sleep(Duration::from_millis(50))
-                }
-                Ok(None) => break Fault("TIMEOUT"),
-                Err(_) => break Fault("ACQUISITION_FAILED"),
-            }
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(failure)
-    };
     let signature = |path: &Path, version: &str| -> Result<()> {
         let mut cmd = Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"));
         cmd.args(["-NoProfile","-NonInteractive","-Command", "$ErrorActionPreference='Stop';$s=Get-AuthenticodeSignature -LiteralPath $env:ST_CHECK_FILE;if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '(?:^|,\\s*)O=Google LLC(?:,|$)') {exit 1};if ($env:ST_CHROME_VERSION){$v=(Get-Item -LiteralPath $env:ST_CHECK_FILE).VersionInfo;if($v.ProductName -ne 'Google Chrome' -or $v.ProductVersion -ne $env:ST_CHROME_VERSION){exit 1}}"]);

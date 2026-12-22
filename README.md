@@ -10,7 +10,15 @@ For an unpublished native release, set `PI_STEALTHISH_NATIVE_MANIFEST` to the ab
 
 ## Use without Pi
 
-Download the executable for your platform. On Linux, use x86-64 with glibc **2.31 or newer** and Chrome’s system libraries. Make the executable runnable. Run `stealthish ensure`, then `stealthish run`. On Windows, the program is `stealthish.exe`. `--data-dir ABSOLUTE_PATH` selects a private data root; otherwise Linux uses `${XDG_DATA_HOME:-$HOME/.local/share}/stealthish` and Windows uses `%LOCALAPPDATA%\Stealthish`. Do not run as Administrator or root.
+Download the executable listed for your host in the release manifest. Run `stealthish ensure`, then `stealthish run` as your normal user. The Windows program is `stealthish.exe`. On Unix, make the executable runnable. `--data-dir ABSOLUTE_PATH` overrides the private data root.
+
+| Release target | Host | Default data root |
+|---|---|---|
+| `linux-x64` | x86-64, glibc 2.31+ and Chrome’s system libraries | `${XDG_DATA_HOME:-$HOME/.local/share}/stealthish` |
+| `win32-x64` | Native Windows 11 x64 | `%LOCALAPPDATA%\Stealthish` |
+| `darwin-arm64` | Apple Silicon, macOS 15+ (candidate) | `~/Library/Application Support/Stealthish` |
+
+Mac support requires a release with a `darwin-arm64` asset. Intel Macs and Pi running under Rosetta are not supported.
 
 Send one JSON line at a time and read the reply before sending the next:
 
@@ -70,7 +78,9 @@ The async Rust API is `BrowserSession::open(&data_dir).await`, `execute(operatio
 
 ## Installations and updates
 
-`ensure` downloads the pinned Patchright core, private Node and official Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. On Windows only, fresh setup can use Chrome's per-executable `initial_preferences`. No registry writes or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
+`ensure` downloads the pinned Patchright core, private Node and official retail Chrome. Chrome installs and updates the Store edition of uBlock Origin Lite. Windows uses `initial_preferences` beside the private executable for first installation. No registry edits or first-run reset on an existing profile. Startup checks the actual Store registration and filtering using a short-lived local HTTP page.
+
+On Apple Silicon, setup mounts a verified version-specific DMG read-only, copies the application bundle and checks Google's signature, version and ARM64 support. It registers the Store ID in `profile/External Extensions` for a new profile, without changing the signed bundle or Chrome policy. Persistent Chrome uses the macOS Keychain. Keep profiles on the computer and account that created them.
 
 `status` reports the selected release without opening Chrome. `prepare --release ID` and `activate --release ID` separate download from activation. Activation keeps the previous release, closed profile, settings and launcher. The new profile copy excludes regenerable caches. `recover --accept-data-loss` restores the matching previous state and retains post-update data separately.
 
@@ -80,7 +90,7 @@ After successful activation, up to eight superseded automatic native releases an
 
 ## Build
 
-`rust-toolchain.toml` pins Rust 1.100.1. With rustup, build the CLI from this checkout with `cargo build --locked --release --bin stealthish`. The checkout’s Cargo config disables the driver dependency’s build-time download. If you depend on the Rust library from another project, set `PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1` for that build. `ensure` supplies the runtime driver. For a Linux release, use the pinned GNU build environment rather than linking to the developer’s libc. The build helper uses rootless Podman or Docker; neither is needed to install or run Stealthish. Package both targets from the same source version:
+`rust-toolchain.toml` pins Rust 1.100.1. With rustup, build the CLI from this checkout with `cargo build --locked --release --bin stealthish`. The checkout’s Cargo config disables the driver dependency’s build-time download. If you depend on the Rust library from another project, set `PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1` for that build. `ensure` supplies the runtime driver. For a Linux release, use the pinned GNU build environment rather than linking to the developer’s libc. The build helper uses rootless Podman or Docker; neither is needed to install or run Stealthish. Package the targets from one commit. For a Linux and Windows build:
 
 ```sh
 ./tools/build-linux-release
@@ -90,8 +100,12 @@ cargo run --locked --release --features packaging --bin package-release -- \
   target/x86_64-pc-windows-gnu/release/stealthish.exe dist
 ```
 
+For Apple Silicon, dispatch [Apple Silicon candidate](.github/workflows/macos.yml) at the intended commit. The manual workflow uses the pinned toolchain, signs a native development build ad hoc, and runs first installation and reopen on macOS 15 and 26. It uploads only the executable and its checksum. It does not publish or use Developer ID credentials.
+
+On a Mac, the equivalent build command is `cargo build --locked --release --target aarch64-apple-darwin --bin stealthish`. The deployment target is macOS 15.0. For a public release, sign with Developer ID, notarize and verify before packaging. Pass the final Mac executable **between the Windows executable and the output directory**. The packer checks the Mach-O architecture, deployment target and signature structure, then hashes the final bytes. It does not validate a signing identity.
+
 The Windows GNU linker writes a zero PE timestamp through `.cargo/config.toml`. The packer rejects a nonzero COFF timestamp. Rebuild with the same compiler and linker; no original build time is required.
 
-The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish. Before release, check both retail pins against [Google’s desktop security updates](https://chromereleases.googleblog.com/search/label/Stable%20updates). When Chrome or the driver changes, verify that an embedded origin cannot read the same origin’s storage under a different top-level site.
+The Linux CLI links its Rust dependencies statically and uses the system GNU loader and runtime. The packer checks the executable’s shared dependencies and required ABI versions before writing the manifest. A newer builder is acceptable if its output meets the same floor. The pinned Node and Chrome executables also use system libraries. Cross-build tools are for publishers only. Packaging does not publish. Before release, check the selected retail pins against [Google’s desktop security updates](https://chromereleases.googleblog.com/search/label/Stable%20updates). When Chrome or the driver changes, verify that an embedded origin cannot read the same origin’s storage under a different top-level site.
 
 See [DESIGN.md](DESIGN.md). The complete Python source, original driver adaptations, and detector runners remain available at [v0.1.0.dev17](https://github.com/errantmind/stealthish/tree/v0.1.0.dev17). Each measurement applies to its recorded executable and driver versions.

@@ -8,16 +8,17 @@ use std::{
     path::PathBuf,
 };
 use stealthish::release::{
-    DRIVER_NAME, DRIVER_VERSION, LINUX_CHROME, LINUX_MINIMUM_GLIBC, NODE_VERSION, STORE_ID,
-    WINDOWS_CHROME, WINDOWS_RETAIL, sha256_hex,
+    DARWIN_MINIMUM_MAJOR, DRIVER_NAME, DRIVER_VERSION, LINUX_CHROME, LINUX_MINIMUM_GLIBC,
+    LINUX_TARGET, MACOS_CHROME, MACOS_MINIMUM_MAJOR, MACOS_TARGET, NODE_VERSION, STORE_ID,
+    WINDOWS_CHROME, WINDOWS_RETAIL, WINDOWS_TARGET, sha256_hex,
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 3 {
-        return Err("usage: package-release <GNU/Linux x86-64 executable> <Windows x64 executable> <output directory>".into());
+    let mut args: Vec<_> = std::env::args_os().skip(1).take(5).collect();
+    if !matches!(args.len(), 3 | 4) {
+        return Err("usage: package-release <GNU/Linux x86-64 executable> <Windows x64 executable> [Apple Silicon executable] <output directory>".into());
     }
     let version = env!("CARGO_PKG_VERSION");
-    let root = PathBuf::from(&args[2]);
+    let root = PathBuf::from(args.pop().expect("validated output argument"));
     fs::create_dir_all(&root)?;
     let dest = root.join(format!("v{version}"));
     if dest.try_exists()? {
@@ -28,19 +29,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if windows["version"] != WINDOWS_CHROME || windows["executable"] != "Chrome-bin/chrome.exe" {
         return Err("Windows retail artifact disagrees with the release pins".into());
     }
+    if args.len() == 3 {
+        stealthish::release::macos_image()?;
+    }
     let mut manifest = json!({
         "schemaVersion":2, "protocolVersion":1, "appVersion":version,
         "driver":{"name":DRIVER_NAME, "version":DRIVER_VERSION, "node":NODE_VERSION},
         "blocker":{"provider":"store", "id":STORE_ID}, "targets":{}
     });
-    for (index, (target, ext, chrome)) in [
-        ("linux-x64", "", LINUX_CHROME),
-        ("win32-x64", ".exe", WINDOWS_CHROME),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let path = PathBuf::from(&args[index]);
+    let platforms = [
+        (LINUX_TARGET, "", LINUX_CHROME),
+        (WINDOWS_TARGET, ".exe", WINDOWS_CHROME),
+        (MACOS_TARGET, "", MACOS_CHROME),
+    ];
+    assert!(args.len() <= platforms.len());
+    for (path, (target, ext, chrome)) in args.into_iter().zip(platforms) {
+        let path = PathBuf::from(path);
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file() || !(4096..=128 * 1024 * 1024).contains(&meta.len()) {
             return Err("invalid release executable".into());
@@ -56,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !bytes.windows(id.len()).any(|s| s == id.as_bytes()) {
             return Err("executable does not match the target and version".into());
         }
-        if index == 0 {
+        if target == LINUX_TARGET {
             // Inspect the executable itself, without running it on the publisher's host.
             let elf = Elf::parse(&bytes)?;
             if !elf.is_64
@@ -153,7 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("missing mandatory glibc imports".into());
             }
             println!("Linux ABI: highest mandatory {symbol}; supported minimum {major}.{minor}");
-        } else {
+        } else if target == WINDOWS_TARGET {
             let offset = u32::from_le_bytes(bytes[60..64].try_into()?) as usize;
             if !bytes.starts_with(b"MZ")
                 || bytes.get(offset..).and_then(|v| v.get(..6))
@@ -165,6 +169,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(
                     "Windows COFF timestamp must be zero; build with the repository's MinGW flags"
                         .into(),
+                );
+            }
+        } else {
+            use goblin::mach::{
+                MachO,
+                constants::cputype::CPU_TYPE_ARM64,
+                header::MH_EXECUTE,
+                load_command::{CommandVariant, PLATFORM_MACOS},
+            };
+            assert_eq!(target, MACOS_TARGET);
+            let image = MachO::parse(&bytes, 0)?;
+            if !image.is_64
+                || !image.little_endian
+                || image.header.cputype != CPU_TYPE_ARM64
+                || image.header.filetype != MH_EXECUTE
+            {
+                return Err("expected a thin ARM64 macOS executable".into());
+            }
+            let mut deployment = None;
+            let mut signature = false;
+            for command in &image.load_commands {
+                match &command.command {
+                    CommandVariant::BuildVersion(build) => {
+                        if build.platform != PLATFORM_MACOS
+                            || deployment.replace(build.minos).is_some()
+                        {
+                            return Err("invalid macOS deployment command".into());
+                        }
+                    }
+                    CommandVariant::CodeSignature(blob) => {
+                        // Structural check only. Verify the signature on the Mac before packaging.
+                        signature = bytes
+                            .get(blob.dataoff as usize..)
+                            .and_then(|data| data.get(..blob.datasize as usize))
+                            .is_some_and(|data| {
+                                data.len() >= 12 && data.starts_with(&0xfade0cc0u32.to_be_bytes())
+                            });
+                    }
+                    _ => (),
+                }
+            }
+            if deployment != Some(MACOS_MINIMUM_MAJOR << 16) || !signature {
+                return Err(
+                    "expected a signed ARM64 binary built for the declared macOS minimum".into(),
                 );
             }
         }
@@ -181,11 +229,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut item =
             json!({"app":{"filename":filename,"sha256":sha.as_str()},"browserVersion":chrome});
-        if index == 0 {
-            let [major, minor] = LINUX_MINIMUM_GLIBC;
-            item["minimumGlibc"] = Value::from(format!("{major}.{minor}"));
-        } else {
-            item["minimumWindowsBuild"] = Value::from(22000);
+        match target {
+            LINUX_TARGET => {
+                let [major, minor] = LINUX_MINIMUM_GLIBC;
+                item["minimumGlibc"] = Value::from(format!("{major}.{minor}"));
+            }
+            WINDOWS_TARGET => item["minimumWindowsBuild"] = Value::from(22000),
+            MACOS_TARGET => item["minimumDarwinMajor"] = Value::from(DARWIN_MINIMUM_MAJOR),
+            _ => unreachable!("unknown release target"),
         }
         manifest["targets"][target] = item;
     }

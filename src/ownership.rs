@@ -18,7 +18,7 @@ impl From<io::Error> for OwnershipError {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl From<rustix::io::Errno> for OwnershipError {
     fn from(error: rustix::io::Errno) -> Self {
         Self::Io(error.into())
@@ -41,7 +41,7 @@ impl ProfileLock {
             return Err(OwnershipError::InvalidPath);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let file = {
             use rustix::fs::{
                 FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat, open, openat,
@@ -157,7 +157,7 @@ impl ProfileLock {
 }
 
 // Maintenance can borrow the same lock for verification, not reopen the path.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl std::os::fd::AsFd for ProfileLock {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.file.as_fd()

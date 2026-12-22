@@ -15,21 +15,18 @@ pub use dunce::canonicalize;
 pub use std::fs::canonicalize;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const TARGET: &str = if cfg!(windows) {
-    "win32-x64"
-} else {
-    "linux-x64"
-};
-pub const CHROME_VERSION: &str = if cfg!(windows) {
-    crate::release::WINDOWS_CHROME
-} else {
-    crate::release::LINUX_CHROME
-};
-pub const CHROME: &str = if cfg!(windows) {
-    "browser/Chrome-bin/chrome.exe"
-} else {
-    "browser/chrome"
-};
+#[cfg(target_os = "linux")]
+pub use crate::release::{LINUX_CHROME as CHROME_VERSION, LINUX_TARGET as TARGET};
+#[cfg(target_os = "macos")]
+pub use crate::release::{MACOS_CHROME as CHROME_VERSION, MACOS_TARGET as TARGET};
+#[cfg(windows)]
+pub use crate::release::{WINDOWS_CHROME as CHROME_VERSION, WINDOWS_TARGET as TARGET};
+#[cfg(target_os = "linux")]
+pub const CHROME: &str = "browser/chrome";
+#[cfg(windows)]
+pub const CHROME: &str = "browser/Chrome-bin/chrome.exe";
+#[cfg(target_os = "macos")]
+pub const CHROME: &str = "browser/Google Chrome.app/Contents/MacOS/Google Chrome";
 pub const PROGRAM: &str = if cfg!(windows) {
     "stealthish.exe"
 } else {
@@ -186,6 +183,17 @@ impl Fault {
                 "The download exceeds the 32 MiB artifact limit. No file was saved."
             }
             "CHECKSUM_FAILED" => "The component did not match the selected release digest.",
+            "MACOS_IMAGE_MOUNT" => {
+                "macOS could not mount the verified Chrome disk image read-only."
+            }
+            "MACOS_IMAGE_DETACH" => "macOS could not detach the private Chrome disk image.",
+            "MACOS_BUNDLE_COPY" => "macOS could not copy the private Chrome application bundle.",
+            "MACOS_BUNDLE_INVALID" => {
+                "The Chrome bundle failed its version, architecture or Google signature check."
+            }
+            "MACOS_LAUNCH_POLICY" => {
+                "Chrome did not retain the expected Keychain and private updater settings."
+            }
             "INVALID_REQUEST" => "The request is not valid for this operation.",
             "CANCELLED" => "The operation was cancelled and was not retried.",
             "TIMEOUT" => "The operation exceeded its deadline and was not retried.",
@@ -371,8 +379,10 @@ pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(parent)
 }
 pub fn sync_directory(path: &Path) -> Result<()> {
+    // Sync the directory entry after a rename. On Apple, File::sync_all uses
+    // F_FULLFSYNC; reserve that for the file contents written above.
     #[cfg(unix)]
-    File::open(path)?.sync_all()?;
+    rustix::fs::fsync(File::open(path)?).map_err(std::io::Error::from)?;
     #[cfg(windows)]
     let _ = path;
     Ok(())
@@ -408,17 +418,17 @@ pub fn default_root() -> Result<PathBuf> {
         }
         return Ok(p);
     }
-    #[cfg(unix)]
-    let base = std::env::var_os("XDG_DATA_HOME")
+    #[cfg(target_os = "linux")]
+    let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")));
+        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")))
+        .map(|base| base.join("stealthish"));
+    #[cfg(target_os = "macos")]
+    let root = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Stealthish"));
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    Ok(base.ok_or(Fault("INVALID_CONFIG"))?.join(if cfg!(windows) {
-        "Stealthish"
-    } else {
-        "stealthish"
-    }))
+    let root = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stealthish"));
+    root.ok_or(Fault("INVALID_CONFIG"))
 }
 pub struct Artifacts {
     path: PathBuf,

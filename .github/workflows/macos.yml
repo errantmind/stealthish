@@ -1,0 +1,66 @@
+name: Apple Silicon candidate
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the pinned toolchain's native executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo build --locked --release --target aarch64-apple-darwin --bin stealthish
+          cd target/aarch64-apple-darwin/release
+          /usr/bin/lipo stealthish -verify_arch arm64
+          xcrun vtool -show-build stealthish
+          # Development only. No Developer ID, notarization credentials or release writes.
+          /usr/bin/codesign --force --sign - --timestamp=none --identifier com.github.errantmind.stealthish stealthish
+          /usr/bin/codesign --verify --strict stealthish
+          ./stealthish --build-id
+          shasum -a 256 stealthish | tee stealthish.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-arm64-${{ github.sha }}
+          path: |
+            target/aarch64-apple-darwin/release/stealthish
+            target/aarch64-apple-darwin/release/stealthish.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  activate:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: darwin-arm64-${{ github.sha }}
+      - name: Prepare private Chrome, check filtering and reopen the profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          shasum -a 256 -c stealthish.sha256
+          chmod 700 stealthish
+          /usr/bin/codesign --verify --strict stealthish
+          root="$RUNNER_TEMP/Stealthish Candidate"
+          ./stealthish ensure --data-dir "$root"
+          "$root/stealthish" status
+          "$root/stealthish" run <<'JSON' | jq -ce 'if .code == "OK" then . else error(.code) end'
+          {"schemaVersion":1,"id":"1","operation":"session_status","params":{}}
+          {"schemaVersion":1,"id":"2","operation":"close","params":{}}
+          JSON

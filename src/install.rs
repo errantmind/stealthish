@@ -103,6 +103,20 @@ pub fn ready(root: &Path, name: &str, source: &str) -> Result<bool> {
         return Ok(false);
     }
     let manifest: Value = serde_json::from_slice(&read_small(&file, 16 * 1024 * 1024)?)?;
+    // Chrome's signed framework points at the installed version. A changed
+    // link must trigger repair before the new browser can open this profile.
+    #[cfg(target_os = "macos")]
+    {
+        let framework = dir.join(
+            "browser/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework",
+        );
+        if !fs::read_link(framework.join("Versions/Current"))
+            .is_ok_and(|path| path == Path::new(CHROME_VERSION))
+            || !framework.join("Google Chrome Framework").is_file()
+        {
+            return Ok(false);
+        }
+    }
     Ok(manifest["nativeFormat"] == 1
         && manifest["platform"] == TARGET
         && manifest["appVersion"] == VERSION
@@ -119,11 +133,12 @@ pub fn ready(root: &Path, name: &str, source: &str) -> Result<bool> {
             "driver/package/lib/coreBundle.js",
             "driver/package/lib/identity.cjs",
             "driver/package/lib/careful.cjs",
-            if cfg!(windows) {
-                "browser/Chrome-bin/initial_preferences"
-            } else {
-                "browser/extensions/ddkjiahejlhfcafbddmgiahcphecmpfh.json"
-            },
+            #[cfg(windows)]
+            "browser/Chrome-bin/initial_preferences",
+            #[cfg(target_os = "linux")]
+            "browser/extensions/ddkjiahejlhfcafbddmgiahcphecmpfh.json",
+            #[cfg(target_os = "macos")]
+            "browser/Google Chrome.app/Contents/Info.plist",
         ]
         .iter()
         .all(|p| dir.join(p).is_file()))

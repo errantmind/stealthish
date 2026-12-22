@@ -21,6 +21,15 @@ const REGISTRATION: &str = r#"id => {
 }"#;
 const DASHBOARD: &str = "chrome-extension://ddkjiahejlhfcafbddmgiahcphecmpfh/dashboard.html";
 
+/// Chrome reads the same Store entry from different directories on Linux and Mac.
+#[cfg(unix)]
+pub fn register(directory: &std::path::Path) -> Result<()> {
+    private_dir(directory)?;
+    let file = std::fs::File::create_new(directory.join(format!("{STORE_ID}.json")))?;
+    serde_json::to_writer(file, &json!({"external_update_url": STORE_URL}))?;
+    Ok(())
+}
+
 async fn internal(page: &Page, url: &str) -> Result<()> {
     page.goto(url, None)
         .await
@@ -117,7 +126,7 @@ pub async fn verify(
     let mut record = registration(page, maintenance)
         .await?
         .ok_or(Fault("BLOCKER_NOT_INSTALLED"))?;
-    if cfg!(windows)
+    if cfg!(any(windows, target_os = "macos"))
         && initial_store
         && record["status"] == "DISABLED"
         && record["reasons"] == json!(["DISABLE_EXTERNAL_EXTENSION"])

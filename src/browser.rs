@@ -14,8 +14,8 @@ const DRIVER_DISABLED_FEATURES: &str = concat!(
     "msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion"
 );
 
-// Headless Linux needs an explicit native rendering path. Windows and headed
-// sessions keep Chrome's platform selection. The software fallback stays enabled.
+// Only headless Linux needs an explicit rendering path. Keep Chrome's platform
+// selection on Windows and macOS. The software fallback stays enabled.
 const LINUX_GPU_ARGS: [&str; 4] = [
     "--enable-gpu",
     "--use-angle=vulkan",
@@ -115,7 +115,7 @@ impl Browser {
                 return Err(error);
             }
         };
-        let launch = |first: bool| {
+        let launch = |first_run: bool| {
             let features = DRIVER_DISABLED_FEATURES.replace(",ThirdPartyStoragePartitioning,", ",");
             let mut args = vec![
                 format!("{features},UACHOverrideBlank"),
@@ -133,9 +133,22 @@ impl Browser {
             if cfg!(target_os = "linux") && config.headless {
                 args.extend(LINUX_GPU_ARGS.map(String::from));
             }
-            if first {
+            if first_run {
+                assert!(cfg!(windows) && maintenance && initialize);
                 args.push("--force-first-run".into());
             }
+            let ignored = [
+                "--disable-extensions",
+                "--disable-default-apps",
+                "--disable-background-networking",
+                "--disable-component-update",
+                DRIVER_DISABLED_FEATURES,
+                // Persistent cookies must use Chrome's real Keychain across upgrades.
+                #[cfg(target_os = "macos")]
+                "--use-mock-keychain",
+                #[cfg(target_os = "macos")]
+                "--password-store=basic",
+            ];
             let options = BrowserContextOptions::builder()
                 .args(args)
                 .executable_path(executable.into())
@@ -144,17 +157,7 @@ impl Browser {
                 .chromium_sandbox(true)
                 .timeout(60_000.0)
                 .accept_downloads(true)
-                .ignore_default_args(IgnoreDefaultArgs::Array(
-                    [
-                        "--disable-extensions",
-                        "--disable-default-apps",
-                        "--disable-background-networking",
-                        "--disable-component-update",
-                        DRIVER_DISABLED_FEATURES,
-                    ]
-                    .map(String::from)
-                    .into(),
-                ));
+                .ignore_default_args(IgnoreDefaultArgs::Array(ignored.map(String::from).into()));
             driver
                 .chromium()
                 .launch_persistent_context_with_options(profile, options.build())
@@ -169,14 +172,19 @@ impl Browser {
         let checked = async {
             let mut page = context.new_page().await?;
             let policy_installs = blocker::policy(&page).await?;
-            let initial = cfg!(windows)
+            let initial = cfg!(any(windows, target_os = "macos"))
                 && maintenance
                 && initialize
                 && !policy_installs
                 && blocker::registration(&page, false).await?.is_none();
             if initial {
                 context.close().await?;
-                context = launch(true).await?;
+                // On Mac the Store registration belongs to this user-data directory,
+                // not the signed application or Chrome's default profile. It is
+                // retained with the profile and never rewritten during an upgrade.
+                #[cfg(target_os = "macos")]
+                blocker::register(&Path::new(profile).join("External Extensions"))?;
+                context = launch(cfg!(windows)).await?;
                 page = context.new_page().await?;
                 blocker::policy(&page).await?;
             }
@@ -196,6 +204,16 @@ impl Browser {
                 }"#, None::<&()>).await.map_err(|_| fault)?;
                 if !safe {
                     return Err(fault);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let private_launch: bool = page.evaluate(r#"() => {
+                        const line = document.getElementById('command_line')?.textContent || '';
+                        return !line.includes('--use-mock-keychain') && line.includes('--disable-updater-scheduler');
+                    }"#, None::<&()>).await.map_err(|_| Fault("MACOS_LAUNCH_POLICY"))?;
+                    if !private_launch {
+                        return Err(Fault("MACOS_LAUNCH_POLICY"));
+                    }
                 }
             }
             let record = blocker::verify(&context, &page, initialize, maintenance, initial).await?;
