@@ -100,9 +100,9 @@ cargo run --locked --release --features packaging --bin package-release -- \
   target/x86_64-pc-windows-gnu/release/stealthish.exe dist
 ```
 
-For Apple Silicon, dispatch [Apple Silicon candidate](.github/workflows/macos.yml) at the intended commit. The manual workflow uses the pinned toolchain, signs a native development build ad hoc, and runs first installation and reopen on macOS 15 and 26. It uploads only the executable and its checksum. It does not publish or use Developer ID credentials.
+For Apple Silicon, dispatch [Apple Silicon candidate](.github/workflows/macos.yml) at the intended commit. On a Mac, the equivalent build command is `cargo build --locked --release --target aarch64-apple-darwin --bin stealthish`. The deployment target is macOS 15.0. The workflow verifies the signature produced by Apple's linker and uses the unchanged executable for installation and reopen on macOS 15 and 26. No Apple account or separate signing step is needed for the build. It uploads the executable and checksum without publishing them.
 
-On a Mac, the equivalent build command is `cargo build --locked --release --target aarch64-apple-darwin --bin stealthish`. The deployment target is macOS 15.0. For a public release, sign with Developer ID, notarize and verify before packaging. Pass the final Mac executable **between the Windows executable and the output directory**. The packer checks the Mach-O architecture, deployment target and signature structure, then hashes the final bytes. It does not validate a signing identity.
+Pass the verified Mac executable **between the Windows executable and the output directory**. The packer checks the Mach-O architecture, deployment target and signature structure, then hashes the final bytes. The linker signature does not identify a publisher or provide Apple notarization. Chrome retains Google's signature.
 
 The Windows GNU linker writes a zero PE timestamp through `.cargo/config.toml`. The packer rejects a nonzero COFF timestamp. Rebuild with the same compiler and linker; no original build time is required.
 

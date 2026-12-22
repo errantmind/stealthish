@@ -246,14 +246,31 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
         if fs::metadata(&dmg)?.len() != image.size {
             return Err(Fault("ARCHIVE_INVALID"));
         }
-        let run = |cmd: &mut Command, seconds, error: Fault| -> Result<()> {
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| error)?;
-            wait(&mut child, seconds).map_err(|_| error)
+        // Native stderr stays in the CLI log. Pi can relay the matching detail line
+        // without exposing the command arguments, paths or other child output.
+        let execute = |cmd: &mut Command, seconds, stage: Fault| {
+            let started = cmd.stdin(Stdio::null()).spawn();
+            let tool = cmd
+                .get_program()
+                .to_str()
+                .and_then(|s| s.strip_prefix("/usr/bin/"))
+                .expect("fixed macOS system utility");
+            let mut child = started.map_err(|error| {
+                eprintln!("{} detail: {tool} could not start: {error}.", stage.0);
+                stage
+            })?;
+            match wait_for_exit(&mut child, seconds) {
+                Ok(status) if status.success() => return Ok(child),
+                Ok(status) => eprintln!("{} detail: {tool} {status}.", stage.0),
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    eprintln!("{} detail: {tool} timed out after {seconds}s.", stage.0);
+                }
+                Err(error) => eprintln!("{} detail: {tool} wait failed: {error}.", stage.0),
+            }
+            Err(stage)
+        };
+        let run = |cmd: &mut Command, seconds, stage| {
+            execute(cmd.stdout(Stdio::null()), seconds, stage).map(drop)
         };
         let directory = release.join("browser");
         private_dir(&directory)?;
@@ -298,36 +315,65 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
         copied?;
-        // Validate the complete bundle, then constrain just the outer app. Its
-        // nested helper bundles have their own identifiers. Never re-sign Chrome.
-        let invalid = Fault("MACOS_BUNDLE_INVALID");
+        // Validate the entire bundle. Only the outer app has Chrome's identifier.
         run(
             Command::new("/usr/bin/codesign")
                 .args(["--verify", "--strict", "--deep", "--all-architectures"])
                 .arg(&bundle),
             120,
-            invalid,
+            Fault("MACOS_BUNDLE_SIGNATURE"),
         )?;
-        let requirement = format!(
-            r#"-R=anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV" and info[CFBundleShortVersionString] = "{CHROME_VERSION}""#
-        );
         run(
             Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--all-architectures"])
-                .arg(requirement)
+                .args(["--verify", "--strict", "--all-architectures", "-R"])
+                .arg(r#"=anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV""#)
                 .arg(&bundle),
             60,
-            invalid,
+            Fault("MACOS_BUNDLE_IDENTITY"),
         )?;
-        // Verification checks the slices present, not whether ARM64 is among them.
-        // Select the slice in display mode without requiring Xcode's lipo tool.
+        // Checking all present architectures does not require an ARM64 slice.
         run(
             Command::new("/usr/bin/codesign")
-                .args(["--display", "--architecture", "arm64"])
+                .args(["--verify", "--strict", "--architecture", "arm64"])
                 .arg(&bundle),
             30,
-            invalid,
+            Fault("MACOS_BUNDLE_ARCH"),
         )?;
+        // Read the exact release version from the verified app's signed Info.plist.
+        let invalid_version = Fault("MACOS_BUNDLE_VERSION");
+        let plist = execute(
+            Command::new("/usr/bin/plutil")
+                .args([
+                    "-extract",
+                    "CFBundleShortVersionString",
+                    "raw",
+                    "-expect",
+                    "string",
+                    "-n",
+                ])
+                .arg(bundle.join("Contents/Info.plist"))
+                .stdout(Stdio::piped()),
+            10,
+            invalid_version,
+        )?;
+        let mut output = plist.stdout.expect("piped plutil output").take(64);
+        let mut version = arrayvec::ArrayVec::<u8, 64>::new();
+        std::io::copy(&mut output, &mut version).map_err(|error| {
+            eprintln!("{} detail: plutil read failed: {error}.", invalid_version.0);
+            invalid_version
+        })?;
+        if version.as_slice() != CHROME_VERSION.as_bytes() {
+            let observed = match str::from_utf8(&version) {
+                Ok("") => "empty version",
+                Ok(s) if s.len() < 64 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') => s,
+                _ => "invalid version",
+            };
+            eprintln!(
+                "{} detail: plutil expected {CHROME_VERSION}, found {observed}.",
+                invalid_version.0
+            );
+            return Err(invalid_version);
+        }
     }
     #[cfg(windows)]
     windows_components(cache, release)?;
@@ -341,28 +387,34 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn wait(child: &mut std::process::Child, seconds: u64) -> Result<()> {
+fn wait_for_exit(
+    child: &mut std::process::Child,
+    seconds: u64,
+) -> std::io::Result<std::process::ExitStatus> {
     assert!((1..=180).contains(&seconds));
     let started = std::time::Instant::now();
     let failure = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(Fault("ACQUISITION_FAILED"))
-                };
-            }
+            Ok(Some(status)) => return Ok(status),
             Ok(None) if started.elapsed() < Duration::from_secs(seconds) => {
                 std::thread::sleep(Duration::from_millis(50))
             }
-            Ok(None) => break Fault("TIMEOUT"),
-            Err(_) => break Fault("ACQUISITION_FAILED"),
+            Ok(None) => break std::io::ErrorKind::TimedOut.into(),
+            Err(error) => break error,
         }
     };
     let _ = child.kill();
     let _ = child.wait();
     Err(failure)
+}
+
+#[cfg(windows)]
+fn wait(child: &mut std::process::Child, seconds: u64) -> Result<()> {
+    match wait_for_exit(child, seconds) {
+        Ok(status) if status.success() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(Fault("TIMEOUT")),
+        _ => Err(Fault("ACQUISITION_FAILED")),
+    }
 }
 
 #[cfg(windows)]

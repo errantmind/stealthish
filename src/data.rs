@@ -188,8 +188,15 @@ impl Fault {
             }
             "MACOS_IMAGE_DETACH" => "macOS could not detach the private Chrome disk image.",
             "MACOS_BUNDLE_COPY" => "macOS could not copy the private Chrome application bundle.",
-            "MACOS_BUNDLE_INVALID" => {
-                "The Chrome bundle failed its version, architecture or Google signature check."
+            "MACOS_BUNDLE_SIGNATURE" => {
+                "macOS could not verify the signatures of Chrome and its bundled components."
+            }
+            "MACOS_BUNDLE_IDENTITY" => {
+                "macOS could not confirm the Google signing team and Chrome application ID."
+            }
+            "MACOS_BUNDLE_ARCH" => "macOS could not verify the ARM64 executable in Chrome.",
+            "MACOS_BUNDLE_VERSION" => {
+                "The signed Chrome version is missing, unreadable or different from the release pin."
             }
             "MACOS_LAUNCH_POLICY" => {
                 "Chrome did not retain the expected Keychain and private updater settings."

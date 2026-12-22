@@ -23,8 +23,7 @@ jobs:
           cd target/aarch64-apple-darwin/release
           /usr/bin/lipo stealthish -verify_arch arm64
           xcrun vtool -show-build stealthish
-          # Development only. No Developer ID, notarization credentials or release writes.
-          /usr/bin/codesign --force --sign - --timestamp=none --identifier com.github.errantmind.stealthish stealthish
+          # Verify the linker output without changing the executable.
           /usr/bin/codesign --verify --strict stealthish
           ./stealthish --build-id
           shasum -a 256 stealthish | tee stealthish.sha256
