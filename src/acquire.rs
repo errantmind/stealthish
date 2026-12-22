@@ -294,8 +294,11 @@ pub fn components(cache: &Path, release: &Path) -> Result<()> {
                 fs::metadata(cache).is_ok_and(|parent| info.dev() != parent.dev())
             });
         let copied = mounted.and_then(|()| {
+            // Do not copy HFS Finder info or resource forks into the signed bundle.
+            // Strict verification rejects them. Keep quarantine and ACLs explicitly.
             run(
                 Command::new("/usr/bin/ditto")
+                    .args(["--norsrc", "--qtn", "--acl"])
                     .arg(mount.join("Google Chrome.app"))
                     .arg(&bundle),
                 180,
